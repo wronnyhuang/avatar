@@ -248,16 +248,19 @@ MOVES = [
     ["?do/make/perform/try/attempt/doing one more @mn", "$mn"],
 ]
 # move nouns ("do a <mn>") -> name
+# a named dance ("jig", "moonwalk") is no plain "dance": it keeps its name (the dstyle patterns -> a style the
+# library has no routine for -> the planner). (The engine's crouch / shimmy were tried as matcher moves: the judged renders
+# read "crouch down" 5 -> 1 against the planner's — they stay the planner's.)
 MN = {"spin": "spin", "spins": "spin", "twirl": "twirl", "twirls": "twirl", "pirouette": "twirl", "pirouettes": "twirl",
       "360": "spin", "backflip": "backflip", "backflips": "backflip",
       "frontflip": "frontflip", "frontflips": "frontflip", "flip": "flip", "flips": "flip", "somersault": "frontflip",
       "somersaults": "frontflip", "summersault": "frontflip", "cartwheel": "cartwheel", "cartwheels": "cartwheel",
       "jump": "jump", "jumps": "jump", "leap": "jump", "leaps": "jump", "hop": "hop", "hops": "hop", "bounce": "bounce",
-      "bounces": "bounce", "dance": "dance", "dances": "dance", "jig": "dance", "boogie": "dance", "bow": "bow",
+      "bounces": "bounce", "dance": "dance", "dances": "dance", "boogie": "dance", "bow": "bow",
       "bows": "bow", "curtsy": "bow", "wiggle": "wiggle", "wiggles": "wiggle", "wobble": "wiggle", "roll": "roll_over",
       "rolls": "roll_over", "walk": "walk", "step": "step", "steps": "step", "backflop": "backflip",
       "handspring": "frontflip", "back flip": "backflip", "front flip": "frontflip", "cart wheel": "cartwheel",
-      "summer salt": "frontflip", "circle": "spin", "circles": "spin", "rotation": "spin", "rotations": "spin", "whirl": "spin", "whirls": "spin", "three sixty": "spin", "some salt": "frontflip", "car wheel": "cartwheel", "moonwalk": "dance", "twirly": "twirl", "flippy": "flip", "spinny": "spin", "dancey": "dance"}
+      "summer salt": "frontflip", "circle": "spin", "circles": "spin", "rotation": "spin", "rotations": "spin", "whirl": "spin", "whirls": "spin", "three sixty": "spin", "some salt": "frontflip", "car wheel": "cartwheel", "twirly": "twirl", "flippy": "flip", "spinny": "spin", "dancey": "dance"}
 # adjectives inside a move noun phrase: -> assignments (filtered per move later)
 MADJ = {"double": {"count": 2}, "triple": {"count": 3}, "quadruple": {"count": 4},
         "big": {"height": 0.8}, "huge": {"height": 0.8}, "giant": {"height": 0.8}, "high": {"height": 0.8},
@@ -297,7 +300,9 @@ MNSTYLE = {w: w for w in ["silly", "happy", "funny", "crazy", "wild", "goofy", "
                           "dinosaur", "zombie", "jelly", "wobbly", "tap", "hula", "salsa", "tango", "irish", "square",
                           "line", "belly", "break", "dizzy", "magic",
                           "wiggle", "shimmy", "jiggle", "bouncy", "boogie", "party", "rock", "pop", "star", "space",
-                          "underwater", "snow", "spring", "tiny"]}
+                          "underwater", "snow", "spring", "tiny",
+                          # the library routines' own words (app/moves.js DSTYLE_KW)
+                          "hip hop", "hiphop", "seventies", "android", "groovy", "bird", "latin", "street", "robotic", "joyful", "cheerful"]}
 
 # ---------------------------------------------------------------------------------------------- objects
 # [pattern, verb, flags] flags: n = needs a describing np (not a bare pronoun) unless a modifier follows,

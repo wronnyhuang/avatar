@@ -14875,7 +14875,17 @@
 "text": "keep facing away until i say so"
 },
 {
-"cmds": [],
+"cmds": [
+{
+"action": "look",
+"hold": true,
+"target": "user"
+},
+{
+"action": "move",
+"name": "dance"
+}
+],
 "text": "keep looking at me while you dance"
 },
 {

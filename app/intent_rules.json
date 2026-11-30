@@ -23,6 +23,18 @@
    "highfive"
   ],
   [
+   "while you're",
+   "and"
+  ],
+  [
+   "while you are",
+   "and"
+  ],
+  [
+   "while you",
+   "and"
+  ],
+  [
    "never mind",
    "nevermind"
   ],
@@ -8962,7 +8974,6 @@
     "bounces": "bounce",
     "dance": "dance",
     "dances": "dance",
-    "jig": "dance",
     "boogie": "dance",
     "bow": "bow",
     "bows": "bow",
@@ -8990,7 +9001,6 @@
     "three sixty": "spin",
     "some salt": "frontflip",
     "car wheel": "cartwheel",
-    "moonwalk": "dance",
     "twirly": "twirl",
     "flippy": "flip",
     "spinny": "spin",
@@ -9206,7 +9216,18 @@
     "underwater": "underwater",
     "snow": "snow",
     "spring": "spring",
-    "tiny": "tiny"
+    "tiny": "tiny",
+    "hip hop": "hip hop",
+    "hiphop": "hiphop",
+    "seventies": "seventies",
+    "android": "android",
+    "groovy": "groovy",
+    "bird": "bird",
+    "latin": "latin",
+    "street": "street",
+    "robotic": "robotic",
+    "joyful": "joyful",
+    "cheerful": "cheerful"
    },
    "style": {},
    "pos": {
