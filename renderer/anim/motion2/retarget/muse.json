@@ -1,0 +1,38 @@
+{
+ "_doc": "task-space retarget of real human motion (canon1) onto Muse's dial rig (renderer/anim/task_retarget.py). Every position is in Muse's UPPER-BODY space (renderer/animals/muse.glsl: x screen right = her anatomical left, y up, z toward the camera; H = 2.30 floor to head top) or her HEAD space (origin at the head centre, +z out of the face). The numbers are read off muse.glsl / muse.body.json; a new character copies this file and measures its own. Motion data licence: CC BY-NC (research demo only), as for Juno's layer.",
+ "character": "muse",
+ "arm": {
+  "shoulder": [0.405, 1.035, 0.0],
+  "shrug_lift": 0.10,
+  "rest": [0.540, 0.555, 0.130],
+  "length": 0.57,
+  "gain_out": 0.95, "gain_in": 1.05, "gain_y": 1.40, "gain_z": 0.80,
+  "palm_up": 0.09
+ },
+ "head": {"neck": [0.0, 1.12, 0.0], "centre": [0.0, 1.64, 0.03], "radii": [0.70, 0.64, 0.62], "move": 0.30},
+ "face_pts": {
+  "nose": [0.0, -0.07, 0.62], "mouth": [0.0, -0.205, 0.578], "chin": [0.0, -0.38, 0.47],
+  "forehead": [0.0, 0.30, 0.55], "top_of_head": [0.0, 0.64, 0.0],
+  "left_eye": [0.228, 0.06, 0.565], "right_eye": [-0.228, 0.06, 0.565],
+  "left_ear": [0.68, 0.05, -0.02], "right_ear": [-0.68, 0.05, -0.02],
+  "left_cheek": [0.40, -0.12, 0.45], "right_cheek": [-0.40, -0.12, 0.45],
+  "back_of_head": [0.0, 0.10, -0.62],
+  "left_temple": [0.58, 0.25, 0.25], "right_temple": [-0.58, 0.25, 0.25]
+ },
+ "body_pts": {
+  "chest": [0.0, 1.00, 0.49], "left_chest": [0.20, 1.00, 0.45], "right_chest": [-0.20, 1.00, 0.45],
+  "left_chest_side": [0.52, 0.95, 0.0], "right_chest_side": [-0.52, 0.95, 0.0],
+  "left_hip": [0.50, 0.62, 0.05], "right_hip": [-0.50, 0.62, 0.05]
+ },
+ "ladder_y": ["rest", "chest", "chin", "left_eye", "top_of_head"],
+ "contact": {"near": 0.05, "far": 0.18, "tau": 0.015, "head_touch": 1.5, "head_far": 2.1, "face_tau": 0.02, "anchor_far": 0.10, "gap_face": 0.045, "face_tangent_scale": 1.5,
+             "body_tangent_scale": 1.0, "body_weight": 1.0,
+             "hands_near": 0.05, "hands_far": 0.20},
+ "torso": {"rad_per_unit": [0.40, 0.28, 0.20], "gain": [1.0, 1.0, 1.0], "bounce_gain": 0.8},
+ "head_gain": [1.2, 1.2, 1.1],
+ "baseline": {"tau_s": 6.0, "params": {"body_yaw": 0.7, "body_pitch": 0.85, "body_lean": 0.8, "head_pitch": 0.5, "head_roll": 0.5}},
+ "fingers": {"open_xs": [-0.2, 0.2, 1.35, 2.2, 2.9], "open_ys": [1.0, 0.85, 0.2, 0.05, 0.0], "point0": 0.9, "point_rng": 0.8,
+             "thumb_fist0": 2.2, "thumb_straight0": -0.1},
+ "turn_gain": 0.5,
+ "shrug0": 0.004, "shrug_m": 0.03
+}

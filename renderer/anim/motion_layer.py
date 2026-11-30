@@ -78,6 +78,26 @@ def wanted(character):
     return character in CHARS and m not in ("0", "off", "false", "no", "")
 
 
+def optin(character):
+    """a DIAL character with a task-space retarget file (anim/motion2/retarget/<character>.json, Muse first) gets
+    the layer only when the session asks for it (&motion2=1); env AVATAR_MOTION2_OPTIN=0 closes that door."""
+    if character in CHARS or os.environ.get("AVATAR_MOTION2_OPTIN", "1").strip().lower() in ("0", "off", "false", "no"):
+        return False
+    if env_mode().lower() in ("0", "off", "false", "no", ""):
+        return False
+    try:
+        from . import task_retarget
+        return task_retarget.available(character)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def optin_info(character):
+    """what the ready message advertises for an opt-in character before its layer is built (off by default)."""
+    return {"on": False, "available": True, "optin": True, "character": character, "mode": env_mode(),
+            "source": "off", "clips": clip_index(), "clip_error": None, "error": None}
+
+
 def _load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -787,6 +807,10 @@ def clip_index():
 class MotionLayer:
     def __init__(self, character, seed=None, mode=None, enabled=True, src=None):
         self.character = character
+        self.rt = None                   # TaskRetarget for a dial character (canon -> its dials in the server)
+        if character not in CHARS:
+            from .task_retarget import TaskRetarget
+            self.rt = TaskRetarget(character)
         self.mode = mode or env_mode()
         if self.mode.lower() in ("1", "on", "mm", "true", "yes"):
             self.mode = "mm"
@@ -857,6 +881,7 @@ class MotionLayer:
 
     def info(self):
         i = {"on": self.on and self.enabled, "available": self.on, "character": self.character, "mode": self.mode,
+             "optin": self.rt is not None,                                          # a dial character (Muse)
              "source": ((getattr(self.src, "info", None) or {}).get("name") or "mm") if self.src is not None else "loading",
              "clips": self.clip_list, "clip_error": self.clip_err, "error": self.dead}
         return i
@@ -876,6 +901,8 @@ class MotionLayer:
                 self._reset_state()
                 if hasattr(self.src, "reset"):
                     self.src.reset()
+                if self.rt is not None:
+                    self.rt.reset()
         except Exception as e:
             self._fail("reset", e)
 
@@ -1035,6 +1062,7 @@ class MotionLayer:
             if base is None:
                 base = neutral()
             cw = {}
+            clip_on = False              # a playing clip replaced the conversational pose (the server re-retargets)
             if self.clips is not None:
                 for slug, mirror, variant in reqs:
                     kw = {"mirror": mirror}
@@ -1052,6 +1080,7 @@ class MotionLayer:
                     cw = {g: float(v) for g, v in (cw or {}).items() if g in GROUPS}
                     if cw and max(cw.values()) > 0.0:
                         base = np.asarray(cp, np.float32).reshape(-1)
+                        clip_on = True
                     else:
                         cw = {}
             on = enabled and pose is not None
@@ -1073,14 +1102,16 @@ class MotionLayer:
                 return None
             modes = {"head": "add", "torso": "add"}
             return (np.ascontiguousarray(base, np.float32), out_w, modes,
-                    1.0 - out_w["arm_r"], 1.0 - out_w["arm_l"])
+                    1.0 - out_w["arm_r"], 1.0 - out_w["arm_l"], clip_on or pose is None)
         except Exception as e:
             self._fail("frame", e)
             return None
 
     def stats(self):
+        ms = lambda a, n: round(1000.0 * a / n, 3) if n else None  # noqa: E731
         c, self.cost = self.cost, {"push": 0.0, "sample": 0.0, "frame": 0.0, "n_sample": 0, "n_frame": 0, "steps": 0}
-        ms = lambda a, n: round(1000.0 * a / n, 3) if n else None
+        if self.rt is not None:          # the dial retarget's own cost (anim thread / dispatch thread)
+            self._rt_ms = (ms(c.get("retarget", 0.0), c["n_sample"]), ms(c.get("blend", 0.0), c["n_frame"]))
         return {"on": self.on and self.enabled, "error": self.dead, "sample_ms": ms(c["sample"], c["n_sample"]),
                 "push_ms_per_frame": ms(c["push"], c["n_sample"]), "frame_ms": ms(c["frame"], c["n_frame"]),
                 "steps": c["steps"], "w": {g: round(v, 2) for g, v in self.w.items()},
@@ -1088,7 +1119,8 @@ class MotionLayer:
                 "src": {k: v for k, v in (getattr(self.src, "info", None) or {}).items()
                         if k in ("name", "active", "alpha", "switches", "starved", "starved_on_screen", "starve_fallbacks")} if self.src is not None else "loading",
                 "step_ms": self._pct_ms(self.step_t),
-                "la_used_ms": self._pct(self.la_used), "la_dispatch_ms": self._pct(self.la_disp)}
+                "la_used_ms": self._pct(self.la_used), "la_dispatch_ms": self._pct(self.la_disp),
+                **({"retarget_ms": getattr(self, "_rt_ms", None)} if self.rt is not None else {})}
 
     @staticmethod
     def _pct_ms(d):
@@ -1105,6 +1137,47 @@ class MotionLayer:
             return None
         a = np.asarray(d, np.float64) * (1000.0 / 30.0)
         return [round(float(np.percentile(a, q)), 1) for q in (10, 50, 90)]
+
+
+def retarget_source(ml, pose):
+    """a dial character's retarget features for the conversational pose at a frame (None if n/a)."""
+    if ml is None or ml.rt is None or pose is None or ml.dead is not None:
+        return None
+    t1 = time.perf_counter()
+    try:
+        S = ml.rt.source(pose)
+    except Exception as e:  # noqa: BLE001
+        ml._fail("retarget", e)
+        return None
+    ml.cost["retarget"] = ml.cost.get("retarget", 0.0) + time.perf_counter() - t1
+    return S
+
+
+def retarget_blend(ml, params, m2, S=None):
+    """blend the layer into a dial character's final dials (in place); m2 = frame()'s tuple.
+    S = the anim thread's features for this frame's conversational pose (re-computed here only while a clip plays)."""
+    if ml is None or ml.rt is None or m2 is None or ml.dead is not None:
+        return params
+    t1 = time.perf_counter()
+    try:
+        if S is None or (len(m2) > 5 and m2[5]):
+            S = ml.rt.source(m2[0], baseline="hold")
+        ml.rt.blend(params, S, m2[1])
+    except Exception as e:  # noqa: BLE001
+        ml._fail("retarget", e)
+    ml.cost["blend"] = ml.cost.get("blend", 0.0) + time.perf_counter() - t1
+    return params
+
+
+def build_optin(character, seed=None, src=None):
+    """the layer for an opt-in dial character (Muse), on, or None."""
+    if not optin(character):
+        return None
+    try:
+        return MotionLayer(character, seed=seed, enabled=True, src=src)
+    except Exception as e:
+        log(f"{character}: no motion layer ({type(e).__name__}: {e})")
+        return None
 
 
 def build(character, seed=None, enabled=True, src=None):
