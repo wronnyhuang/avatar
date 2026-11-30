@@ -93,12 +93,36 @@ class Pcm16Tap extends AudioWorkletProcessor {
     return true;
   }
 }
-// Gemini Live: plays 24 kHz PCM16 chunks (port) at the context rate; {clear:true} drops what is queued (barge-in)
+// plays 24 kHz PCM16 chunks (port) at the context rate; {clear:true} drops what is queued (barge-in)
+// avlat P6 (processorOptions.join, default on; ?pcmjoin=0 = the old path): chunk joins carry the exact position and
+// interpolate into the next chunk's first sample (the old path dropped the last sample of every chunk: a click train at the
+// chunk rate); + playback statistics: queue depth ahead of playback at each chunk arrival, gaps inside a reply (underruns).
 class PcmPlayer extends AudioWorkletProcessor {
-  constructor() { super(); this.q = []; this.cur = null; this.pos = 0; this.step = 24000 / sampleRate; this.frac = 0;
-    this.port.onmessage = e => { const d = e.data; if (d && d.clear) { this.q = []; this.cur = null; this.pos = 0; return; } if (d && d.length) this.q.push(d); }; }
+  constructor(opts) { super(); this.q = []; this.cur = null; this.pos = 0; this.step = 24000 / sampleRate; this.frac = 0;
+    this.join = !!(opts && opts.processorOptions && opts.processorOptions.join);
+    this.st = {chunks: 0, samples: 0, under: 0, under_ms: 0, clears: 0, depth: []}; this.starved = -1; this.lastPost = 0;
+    this.port.onmessage = e => { const d = e.data; if (d && d.clear) { this.q = []; this.cur = null; this.pos = 0; this.st.clears++; this.starved = -1; return; }
+      if (d && d.length) { this.stat(d.length); this.q.push(d); } }; }
+  stat(n) {
+    const S = this.st; S.chunks++; S.samples += n;
+    let ahead = this.cur ? Math.max(0, this.cur.length - this.pos) : 0; for (const c of this.q) ahead += c.length;
+    if (this.cur || this.q.length) { S.depth.push(ahead / 24); if (S.depth.length > 600) S.depth.splice(0, 300); }
+    else if (this.starved >= 0 && currentTime - this.starved < 0.5) { S.under++; S.under_ms += (currentTime - this.starved) * 1000; }
+    this.starved = -1;
+  }
   process(inputs, outputs) {
     const o = outputs[0] && outputs[0][0]; if (!o) return true;
+    if (currentTime - this.lastPost >= 1) { this.lastPost = currentTime; const d = this.st.depth.slice().sort((a, b) => a - b), q = p => d.length ? Math.round(d[Math.min(d.length - 1, Math.floor(p * d.length))]) : null;
+      this.port.postMessage({st: {chunks: this.st.chunks, samples: this.st.samples, under: this.st.under, under_ms: Math.round(this.st.under_ms), clears: this.st.clears, join: this.join, depth_ms: {p10: q(.1), p50: q(.5), p90: q(.9), n: d.length}}}); }
+    if (this.join) {
+      for (let i = 0; i < o.length; i++) {
+        while (this.cur && this.pos >= this.cur.length) { this.pos -= this.cur.length; this.cur = this.q.shift() || null; }
+        if (!this.cur) { this.cur = this.q.shift() || null; this.pos = 0; if (!this.cur) { o.fill(0, i); if (this.starved < 0) this.starved = currentTime; return true; } }
+        const c = this.cur, k = Math.floor(this.pos), f = this.pos - k, a = c[k], b = k + 1 < c.length ? c[k + 1] : (this.q.length ? this.q[0][0] : a);
+        o[i] = (a * (1 - f) + b * f) / 32768; this.pos += this.step;
+      }
+      return true;
+    }
     for (let i = 0; i < o.length; i++) {
       if (!this.cur || this.pos >= this.cur.length - 1) { if (this.cur && this.pos >= this.cur.length - 1) { this.pos -= this.cur.length - 1; } this.cur = this.q.shift() || null; if (!this.cur) { o.fill(0, i); this.pos = 0; return true; } }
       const k = Math.floor(this.pos), f = this.pos - k; o[i] = ((this.cur[k] * (1 - f)) + (this.cur[k + 1] || this.cur[k]) * f) / 32768; this.pos += this.step;
@@ -339,7 +363,11 @@ registerProcessor('avatar-mic-gate', Gate);
   // ---------------------------------------------------------------------------------------------- playout (tap + delay)
   /* createPlayout(ctx, srcNode, {onChunk(s0, pcm|null, silent, ct), delayMs, minMs, maxMs, marginMs})
      -> {start(), stop(), setNeed(ms) (one video-round-trip sample), delayMs(), flush(), tapStartCt, avatarVoice(), stats()}
-     The delay changes only while the delay line holds silence. */
+     The delay changes only while the delay line holds silence.
+     avlat P1 catch-up (o.catchup): the delay also changes inside a SHORT pause (a pause between two phrases, >= the
+     step + 2 x 20 ms): the DelayNode's time is switched at the exact context instant when the output point is inside that
+     pause, so the samples it repeats (a rise) or skips (a fall) are all digital silence — no click, no time-stretch, no
+     pitch change. The delay is then piecewise on the tap timeline: delayAtMs(t) = the delay sample t is heard with. */
   async function createPlayout(ctx, src, o) {
     await ensureWorklet(ctx);
     const tap = new AudioWorkletNode(ctx, 'avatar-voice-tap', {numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1]});
@@ -356,8 +384,46 @@ registerProcessor('avatar-mic-gate', Gate);
     if (!P.aec) out.connect(spk).connect(ctx.destination);
     // buzz: a whole number of samples — a fractional DelayNode time is a linear interpolation between samples, a
     // low-pass that changed with every new delay (at 0.42 of a sample: -2.9 dB at 6 kHz, -12 dB at 10 kHz)
-    const nodeDelay = () => Math.round(Math.max(0, P.D - (P.aec ? P.aec.latencyMs() / 1000 : 0)) * ctx.sampleRate) / ctx.sampleRate;
+    const nodeDelayOf = d => Math.round(Math.max(0, d - (P.aec ? P.aec.latencyMs() / 1000 : 0)) * ctx.sampleRate) / ctx.sampleRate;
+    const nodeDelay = () => nodeDelayOf(P.D);
     delay.delayTime.value = nodeDelay();
+    /* catch-up state. segs = [[tap time (s) from which this delay applies, delay (s)], ...] in order. */
+    const CU = o.catchup ? {m: 0.02, minStep: (o.catchMinMs ?? 20) / 1000, downMin: (o.catchDownMinMs ?? 20) / 1000, downGapS: (o.catchDownGapMs ?? 1500) / 1000, runS: null, pend: 0,
+      on: o.catchup === true, segs: [[-1e9, P.D]], ups: 0, downs: 0, upMs: 0, downMs: 0, lastDownCt: -1e9, guard: 0, log: []} : null;
+    function delayAt(t) {
+      if (!CU) return P.D;
+      const sg = CU.segs; for (let i = sg.length - 1; i > 0; i--) if (sg[i][0] <= t) return sg[i][1];
+      return sg[0][1];
+    }
+    /* the silence known on the tap timeline is [runS, runEnd]; schedule a step of the delay toward P.want inside it if it fits */
+    function cuTry(runS, runEnd, ended) {
+      if (P.want === null || P.startCt === null || ctx.currentTime < CU.pend) return;
+      const dW = P.want - P.D, up = dW > 0, need = Math.abs(dW);
+      if (need < CU.minStep) return;
+      // falls: >= 20 ms and >= 1.5 s after the last change either way (no see-saw on a wobbling need; 40 ms / 3 s cost +32 ms hold);
+      // rises (the lips would trail) at the next pause that fits
+      if (!up && (need < CU.downMin || ctx.currentTime - Math.max(CU.lastDownCt, P.lastChangeCt ?? -1e9) < CU.downGapS)) return;
+      const nowTap = ctx.currentTime - P.startCt, m = CU.m, n0 = nodeDelayOf(P.D);
+      let step = need, a = 0, fits = false;
+      for (let k = 0; k < 3; k++) {                 // the window bound depends on the step (a rise lengthens the line)
+        const n1 = nodeDelayOf(P.D + (up ? step : -step)), mx = Math.max(n0, n1);
+        a = Math.max(runS + m, nowTap - mx + 0.015);   // the switch instant ctx = startCt + a + mx must still be ahead
+        const room = runEnd - m - a;
+        if (room >= step) { fits = true; break; }
+        step = Math.floor(room * 1000) / 1000;
+        if (step < CU.minStep) return;
+      }
+      const bound = a > runS + m + 1e-6;            // the run start no longer binds: more silence will not buy a bigger step
+      if (!fits && !(ended || bound)) return;      // wait for more silence (a longer pause takes a bigger step)
+      if (!fits) { const n1 = nodeDelayOf(P.D + (up ? step : -step)); if (runEnd - m - Math.max(runS + m, nowTap - Math.max(n0, n1) + 0.015) < step - 1e-6) return; }
+      const D1 = P.D + (up ? step : -step), n1 = nodeDelayOf(D1), at = P.startCt + a + Math.max(n0, n1);
+      if (at < ctx.currentTime + 0.012) return;
+      delay.delayTime.setValueAtTime(n1, at);
+      CU.pend = at + 0.005; CU.segs.push([a, D1]); if (CU.segs.length > 64) CU.segs.splice(0, 32);
+      if (up) { CU.ups++; CU.upMs += step * 1000; } else { CU.downs++; CU.downMs += step * 1000; CU.lastDownCt = ctx.currentTime; }
+      CU.log.push([Math.round(at * 1000) / 1000, Math.round(P.D * 1000), Math.round(D1 * 1000), Math.round((runEnd - runS) * 1000)]); if (CU.log.length > 200) CU.log.splice(0, 100);
+      P.D = D1; P.changes++; P.lastChangeCt = ctx.currentTime; if (o.onDelay) o.onDelay(P.D);
+    }
     tap.port.onmessage = e => {
       const m = e.data;
       if (m.t === 'started') { P.startCt = m.ct; if (o.onStart) o.onStart(m.ct); return; }
@@ -369,11 +435,22 @@ registerProcessor('avatar-mic-gate', Gate);
       // a stable delay: change it only for a real shift (>= 20 ms), at most every 4 s, and only inside a long silence
       // (>= 0.6 s and > D + 0.1 s at the tap, so the delay line holds silence) — the eval saw 24-49 changes a clip
       const nowCt = m.ct;
+      if (CU && CU.on) {                            // steps inside pauses (the old whole-line rule is off)
+        const t0 = m.s0 / TSR;
+        if (m.silent && CU.runS === null) CU.runS = t0;
+        if (CU.runS !== null) cuTry(CU.runS, m.silent ? t0 + 480 / TSR : t0, !m.silent);
+        if (!m.silent) CU.runS = null;
+        // the echo canceller's loop latency drifts: re-fit the node only while the whole line is silence and nothing is pending
+        if (P.aec && ctx.currentTime >= CU.pend && P.silentRun / TSR > Math.max(0.6, P.D + 0.1) && Math.abs(delay.delayTime.value - nodeDelay()) > 0.01) delay.delayTime.value = nodeDelay();
+      } else {
       if (P.want !== null && Math.abs(P.want - P.D) >= 0.02 && P.silentRun / TSR > Math.max(0.6, P.D + 0.1)
-          && !(nowCt - (P.lastChangeCt ?? -1e9) < 4)) {
+          && !(nowCt - (P.lastChangeCt ?? -1e9) < 4) && !(CU && ctx.currentTime < CU.pend)) {
+        if (CU && P.startCt !== null) {             // avlat P1 A/B mode (catchup 'ab', switched off): the old rule, recorded as a segment
+          const n0 = nodeDelayOf(P.D), n1 = nodeDelayOf(P.want); CU.segs.push([ctx.currentTime - P.startCt - Math.max(n0, n1), P.want]); if (CU.segs.length > 64) CU.segs.splice(0, 32); }
         P.D = P.want; delay.delayTime.value = nodeDelay(); P.changes++; P.lastChangeCt = nowCt; if (o.onDelay) o.onDelay(P.D);
       }
       if (P.aec && P.silentRun / TSR > Math.max(0.6, P.D + 0.1) && Math.abs(delay.delayTime.value - nodeDelay()) > 0.01) delay.delayTime.value = nodeDelay();
+      }
       P.onChunk(m.s0, m.silent ? null : m.pcm, m.silent, m.ct, m.first, m.rms);
     };
     const api = {
@@ -382,7 +459,10 @@ registerProcessor('avatar-mic-gate', Gate);
       stop() { tap.port.postMessage({t: 'stop'}); if (P.aec) { P.aec.stop(); P.aec = null; } },
       get startCt() { return P.startCt; },
       delayMs: () => P.D * 1000,
-      /* speaker mute: nothing of the avatar's voice reaches the speakers (the tap, the lips, the recording and the transcript are untouched) */
+      delayAtMs: t => delayAt(t) * 1000,                    // the delay tap-time sample t (s) is heard with
+      catchup: !!CU,
+      setCatchup(on) { if (CU) CU.on = !!on; },              // in-session A/B (?dcatch=ab)
+      /* nothing of the avatar's voice reaches the speakers (the tap, the lips, the recording and the transcript are untouched) */
       setMuted(on) { P.spkMuted = !!on; spk.gain.value = on ? 0 : 1; if (P.aec && P.aec.el) P.aec.el.muted = !!on; },
       get muted() { return !!P.spkMuted; },
       /* one sample of "how much delay this frame needed" (ms): frame decoded time - when its audio would be heard undelayed */
@@ -393,6 +473,9 @@ registerProcessor('avatar-mic-gate', Gate);
           P.want = Math.min(P.maxMs, Math.max(P.minMs, p90 + P.marginMs)) / 1000;
         }
       },
+      /* the renderer moved to another host (bridge -> cloud): forget the old link's round trips so the delay follows
+         the new link within ~a dozen frames instead of a 120-sample p90 window (+110 ms lip lag for ~15 s, measured) */
+      resetNeed() { P.need = []; },
       /* interrupted: the server cut the reply; drop what is still inside the delay line */
       flush() {
         const t = ctx.currentTime; P.flushes++;
@@ -407,13 +490,20 @@ registerProcessor('avatar-mic-gate', Gate);
       },
       /* the avatar's level as HEARD now (delayed) */
       avatarVoice() {
-        const at = ctx.currentTime - P.D; let lv = 0;
+        let at = ctx.currentTime - P.D;
+        if (CU && P.startCt !== null) {             // the newest segment whose delay maps now onto its own span
+          const nt = ctx.currentTime - P.startCt, sg = CU.segs; let t = nt - sg[0][1];
+          for (let i = sg.length - 1; i >= 0; i--) { const c = nt - sg[i][1]; if (c >= sg[i][0]) { t = c; break; } }
+          at = P.startCt + t;
+        }
+        let lv = 0;
         for (let i = P.levels.length - 1; i >= 0; i--) { if (P.levels[i][0] <= at) { lv = P.levels[i][1]; break; } }
         return {rms: lv, voiced: lv > 0.008, pitch: null};
       },
       stats: () => ({aec_out: !!P.aec, aec_loop_ms: P.aec ? Math.round(P.aec.latencyMs()) : null, aec_neteq: P.aec && P.aec.neteq ? P.aec.neteq : null, node_delay_ms: Math.round(delay.delayTime.value * 1000), delay_ms: Math.round(P.D * 1000), want_ms: P.want === null ? null : Math.round(P.want * 1000),
         need_p50: pct(P.need.slice(-120), .5), need_p90: pct(P.need.slice(-120), .9), need_n: P.need.length,
-        delay_changes: P.changes, flushes: P.flushes, chunks: P.chunks, silent_chunks: P.silentChunks}),
+        delay_changes: P.changes, flushes: P.flushes, chunks: P.chunks, silent_chunks: P.silentChunks,
+        catchup: CU ? {ups: CU.ups, downs: CU.downs, up_ms: Math.round(CU.upMs), down_ms: Math.round(CU.downMs), log: CU.log.slice(-40)} : undefined}),
     };
     return api;
   }
@@ -440,7 +530,9 @@ registerProcessor('avatar-mic-gate', Gate);
       // shield (see "shield" below)
       sh: {on: false, rid: null, timer: 0, n: 0, held: 0, other: 0}, unprompted: new Set(), evRespAt: 0,
       micMuted: false, spkMuted: false,
-      // quiet: the harness speech gate (app/quiet.js owns the policy; see "quiet" below)
+      // turn-taking counters (S3a) + the half-turn drop (see "half turn" below)
+      ht: {drop: false, streak: 0, gotAudio: false, heard: '', n: {replies: 0, half_drops: 0, half_kept_cap: 0, interrupted: 0, interrupted_early: 0, short_in: 0, resumed_in_gap: 0}, log: []},
+      // the harness speech gate (app/quiet.js owns the policy; see "quiet" below)
       q: {on: false, wake: false, muted: false, graceT: 0, calmUntil: 0, bypass: 0, cancelled: new Set(), segs: new Map(), respAt: new Map(), since: -1e12, heard: '', heardT: 0, dropTurn: false,
         turnAsked: false, tdPending: false, seg: null, n: {blocked: 0, cancelled: 0, audioDropped: 0, interrupts: 0, notesOnly: 0,
         turns: 0, woke: 0, capped: 0, stale: 0}},
@@ -874,12 +966,14 @@ registerProcessor('avatar-mic-gate', Gate);
       const t0 = now();
       const r = await fetch(o.geminiUrl, {method: 'POST', headers: {...(o.rtcHeaders || {}), 'content-type': 'application/json'}, cache: 'no-store',
         body: JSON.stringify({mode, character: o.character, history: o.history && o.history.length ? o.history.slice(-20) : undefined,
-          planner: o.planner === false ? false : undefined})});
+          planner: o.planner === false ? false : undefined, style: o.style || undefined, craft: o.gemCraft, noint: o.gemNoInt})});   // ; ?style= reaches Gemini too; craft / noint (undefined = the hub's config)
       let j = null; try { j = await r.json(); } catch (e) {}
       if (!r.ok || !j || !j.token) { const msg = (j && j.error) || ('HTTP ' + r.status); stop(); emitState('error', msg); throw new Error(msg); }
       V.createMs = Math.round(now() - t0); V.model = j.model; V.gemTools = !!j.tools;
       await ensureWorklet(ctx);
-      const player = new AudioWorkletNode(ctx, 'avatar-pcm-player', {numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1]});
+      const player = new AudioWorkletNode(ctx, 'avatar-pcm-player', {numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1],
+        processorOptions: {join: o.pcmJoin !== false}});   // ?pcmjoin=0 = the old join
+      player.port.onmessage = ev => { if (ev.data && ev.data.st) V.pcmSt = ev.data.st; };
       player.connect(bus); V.player = player;
       const ws = new WebSocket(j.url + '?access_token=' + encodeURIComponent(j.token)); V.ws = ws; V.respN = 0; V.frames = 0;
       ws.onopen = () => { log('ws_open'); ws.send(JSON.stringify({setup: {}})); };
@@ -906,8 +1000,8 @@ registerProcessor('avatar-mic-gate', Gate);
       if (m.setupComplete) { V.ready = true; V.startupMs = Math.round(now() - V.startedAt); log('setup_complete'); emitState('live'); armRenew(null); startVision(); return; }
       const sc = m.serverContent;
       if (sc) {
-        if (sc.interrupted) { log('interrupted'); V.q.turnAsked = false; V.q.dropTurn = false; V.q.turnWords = 0; if (V.player) V.player.port.postMessage({clear: true}); if (o.onInterrupt) o.onInterrupt(); if (o.onResponse) o.onResponse('truncated', {response_id: V.respId}); promptDone(null, 'interrupted'); }
-        if (sc.inputTranscription && sc.inputTranscription.text) quietHeard(sc.inputTranscription.text);
+        if (sc.interrupted) { htInterrupted(); log('interrupted'); V.q.turnAsked = false; V.q.dropTurn = false; V.q.turnWords = 0;   if (V.player) V.player.port.postMessage({clear: true}); if (o.onInterrupt) o.onInterrupt(); if (o.onResponse) o.onResponse('truncated', {response_id: V.respId}); promptDone(null, 'interrupted'); }
+        if (sc.inputTranscription && sc.inputTranscription.text) { quietHeard(sc.inputTranscription.text); V.ht.heard += sc.inputTranscription.text; echoCheck(); }
         if (V.q.on && !V.q.turnAsked && ((sc.modelTurn && sc.modelTurn.parts && sc.modelTurn.parts.length) || (sc.outputTranscription && sc.outputTranscription.text))) {
           // a reply began while quiet — the user's words since the quiet began decide (wake: it plays; else its audio is
           // dropped + interrupted). No user words = the model talking on its own (a tool result, a note): dropped.
@@ -918,12 +1012,13 @@ registerProcessor('avatar-mic-gate', Gate);
           V.q.turnWords = (V.q.turnWords || 0) + sc.outputTranscription.text.split(/\s+/).filter(Boolean).length;
           if (V.q.turnWords > V.talk.gemWords) { V.q.dropTurn = true; V.q.n.capped++; log('talk_capped', {words: V.q.turnWords}); gemInterrupt(true); }
         }
-        const qdrop = V.q.on || V.q.dropTurn;
+        const qdrop = V.q.on || V.q.dropTurn || V.ht.drop;
         for (const p of (sc.modelTurn && sc.modelTurn.parts) || []) {
           if (qdrop && p.inlineData && /audio/.test(p.inlineData.mimeType || '')) { V.q.n.audioDropped++; continue; }
+          if (p.inlineData && /audio/.test(p.inlineData.mimeType || '') && halfTurn()) continue;                      // half turn
           if (p.inlineData && /audio/.test(p.inlineData.mimeType || '')) { const b = atob(p.inlineData.data), a = new Int16Array(b.length >> 1);
             for (let i = 0; i < a.length; i++) a[i] = ((b.charCodeAt(2 * i) | (b.charCodeAt(2 * i + 1) << 8)) << 16) >> 16;
-            if (V.player) V.player.port.postMessage(a, [a.buffer]); V.serverSpeaking = true; if (!V.respId) { V.respId = 'g' + (++V.respN); promptCreated({id: V.respId}); } promptAudio(V.respId); }
+            if (V.player) V.player.port.postMessage(a, [a.buffer]); V.serverSpeaking = true; if (!V.respId) V.respFirstAudioAt = now(); if (!V.respId) { V.respId = 'g' + (++V.respN); promptCreated({id: V.respId}); } promptAudio(V.respId); }
         }
         if (sc.inputTranscription && sc.inputTranscription.text) { const t = sc.inputTranscription.text;
           V.lastUserSpeechAt = now();
@@ -931,8 +1026,8 @@ registerProcessor('avatar-mic-gate', Gate);
             if (o.grabStill && now() - V.lastStill > 1500) { const u = o.grabStill(); if (u) { send({realtimeInput: {video: {mimeType: 'image/jpeg', data: u.slice(u.indexOf(',') + 1)}}}); V.lastStill = now(); } } }   // the still gpt-realtime gets at speech start
           V.transcriptYou += t; if (o.onTranscript) o.onTranscript('you', t, false); }
         if (sc.outputTranscription && sc.outputTranscription.text) { if (V._gemUser) { V._gemUser = false; if (o.onTranscript) o.onTranscript('you', V.transcriptYou, true); V.transcriptYou = ''; }
-          if (!V.respId) { V.respId = 'g' + (++V.respN); promptCreated({id: V.respId}); } if (!qdrop) { V.avText = (V.avText || '') + sc.outputTranscription.text; if (o.onTranscript) o.onTranscript('avatar', sc.outputTranscription.text, false, {response_id: V.respId}); } }
-        if (sc.turnComplete) { if (V._gemUser) { V._gemUser = false; if (o.onTranscript) o.onTranscript('you', V.transcriptYou, true); V.transcriptYou = ''; }
+          if (!V.respId) { V.respId = 'g' + (++V.respN); promptCreated({id: V.respId}); } if (!qdrop) { htSaid(sc.outputTranscription.text); V.avText = (V.avText || '') + sc.outputTranscription.text; if (o.onTranscript) o.onTranscript('avatar', sc.outputTranscription.text, false, {response_id: V.respId}); } }
+        if (sc.turnComplete) { htTurnEnd(); if (V._gemUser) { V._gemUser = false; if (o.onTranscript) o.onTranscript('you', V.transcriptYou, true); V.transcriptYou = ''; }
           if (o.onTranscript && (V.avText || !(V.q.on || V.q.dropTurn))) o.onTranscript('avatar', V.avText || '', true, {response_id: V.respId}); V.avText = ''; if (o.onResponse) o.onResponse('done', {status: 'completed', response_id: V.respId}); const rid = V.respId; V.respId = null; V.serverSpeaking = false; promptDone(rid, 'completed');
           gemTurnEnd(); }
       }
@@ -941,9 +1036,15 @@ registerProcessor('avatar-mic-gate', Gate);
         const c = {name: fc.name, t: Math.round(now()), start_ms: Math.round(now()), batch, start_lat_ms: V.turnOpen && V.turnOpen.user_end_perf ? Math.round(now() - V.turnOpen.user_end_perf) : null};
         let out = {ok: true};
         const qo = quietTool(fc.name, fc.args || {}, c);
+        const camLater = !qo && fc.name === 'see_camera' && o.camTwoStep !== false;                                  // camera
+        if (camLater) V.camStash = null, V.camDefer = true;
         if (qo) out = qo;
         else if (o.onCall) { try { const r = o.onCall(fc.name, fc.args || {}, 'done', c); if (r && typeof r === 'object') out = r; } catch (e) { out = {ok: false, error: String(e.message || e)}; } }
+        V.camDefer = false;
+        const cam = camLater && out && out.ok && V.camStash ? V.camStash : null; V.camStash = null;
+        if (cam) out = Object.assign({}, out, {status: 'looking', next: 'Say nothing yet: the camera frame arrives in the next message; answer him from it then.'});
         V.calls.push(c); send({toolResponse: {functionResponses: [{id: fc.id, name: fc.name, response: out}]}});
+        if (cam) camSend(cam);
       }
       if (m.usageMetadata) { V.usage.push(m.usageMetadata); metric({type: 'usage', usage: m.usageMetadata, vendor: 'gemini'}); }
       if (m.goAway) { log('goaway'); if (!V.stopping && o.onDrop) o.onDrop('renew', true); }
@@ -1027,6 +1128,7 @@ registerProcessor('avatar-mic-gate', Gate);
       // never a tag the model could read out ('[camera]' was): one plainly-marked silent note
       const note = SILENT + String(text).slice(0, 200);
       const img = opt.image && /^data:image\/jpeg;base64,/.test(opt.image) && opt.image.length < 150000 ? opt.image : null;
+      if (GEM && img && V.camDefer) { V.camStash = {img, note: String(text).slice(0, 160)}; V.lastStill = now(); log('cam_deferred'); return {sent: true, responded: false, why}; }   // camera
       if (GEM) {
         if (img) send({realtimeInput: {video: {mimeType: 'image/jpeg', data: img.slice(img.indexOf(',') + 1)}}});
         send({clientContent: {turns: [{role: 'user', parts: [{text: note}]}], turnComplete: respond}});
@@ -1311,6 +1413,97 @@ registerProcessor('avatar-mic-gate', Gate);
       if (!o.transport || mode === 'realtime') qsend({type: 'output_audio_buffer.clear'});
       if (o.onInterrupt) { try { o.onInterrupt(); } catch (e) {} }
     }
+    /* ---- measured on gemini-3.8-live (a colour-probe image): a frame sent while it
+       is answering a see_camera call is NOT seen — the reply comes from no picture at all (named the probe image's colour
+       3-5/15, i.e. guessed: "a blue mug on your desk"); a frame that is in BEFORE a turn is seen 16/16. So the call's result
+       says 'looking', then the frame goes in, then one silent turn asks for the answer (8/8 right, first audio ~1.0 s after
+       the result vs 1.3 s for the guess). ?camtwostep=0 / camTwoStep:false = the old one-step path. */
+    function camSend(cam) {
+      send({realtimeInput: {video: {mimeType: 'image/jpeg', data: cam.img.slice(cam.img.indexOf(',') + 1)}}});
+      V.camN = (V.camN || 0) + 1; log('cam_two_step');
+      setTimeout(() => { if (!V.ready) return;
+        send({clientContent: {turns: [{role: 'user', parts: [{text: SILENT + 'the camera frame is in (' + cam.note + '): answer his question from what it shows, now.'}]}], turnComplete: true}}); }, 300);
+    }
+    /* ---- the vendor ends his turn after 300 ms of quiet, so a pause inside a sentence ("could you
+       ... could you tell me") gets a reply that starts while he is already speaking again (talk-overs and replies
+       to 1-2 word fragments). When a reply's audio arrives and is not audible yet, but the local mic meter says he is
+       speaking right now (>= 120 ms voiced since; the meter ignores frames while the avatar is audible), that reply answers
+       half a turn: its audio is dropped (nothing was heard yet) and his continuing words make the next turn. A reply that
+       arrives while he is quiet is untouched — no wait, no added delay. At most 2 drops in a row (background speech that the
+       meter hears as him can never silence the avatar). ?halfturn=0 / halfTurn:false = off. */
+    function halfTurn() {                              // per audio chunk of a model turn: true = drop it
+      const H = V.ht;
+      if (H.drop) return true;
+      if (!H.gotAudio) {                               // the turn's first chunk: watch until its voice is audible (the
+        H.gotAudio = true; H.sawAudible = false; H.until = now() + 2500;   // playout holds it ~0.6 s; chunks come in bursts)
+        H.q0 = !(V.micSpeaking && ctx.currentTime - V.lastMicVoiceCt < 0.15);   // he was quiet when this reply arrived
+        if (H.echoSus && now() - H.echoT > 4000) H.echoSus = false;
+        if (H.echoSus && !V.q.on) {                     // the reply to its own words is not played
+          H.echoSus = false; H.drop = true; H.n.echo_drops = (H.n.echo_drops || 0) + 1;
+          if (V.player) V.player.port.postMessage({clear: true});
+          log('echo_turn_drop', {heard: H.heard.slice(-60)}); htLog('echo_drop'); return true;
+        }
+        if (o.halfTurn === false || V.q.on) { H.sawAudible = true; return false; }
+        const tick = () => { if (!H.gotAudio || H.drop || H.sawAudible || now() > H.until) return; htCheck(); if (!H.drop && !H.sawAudible) setTimeout(tick, 40); };
+        setTimeout(tick, 40);
+      }
+      return htCheck();
+    }
+    function htCheck() {
+      const H = V.ht;
+      if (H.drop) return true;
+      if (H.sawAudible) return false;
+      if (avatarAudible()) { H.sawAudible = true; if (H.q0) H.capped = false; return false; }   // the cap lifts on a reply that found him quiet   // heard: from now on his voice is a barge-in (the gate's)
+      // voiced in the last 150 ms (the meter's own end comes 450 ms after his last sound: a reply that is merely fast is not a half turn)
+      const voicedNow = V.micSpeaking && ctx.currentTime - V.lastMicVoiceCt < 0.15;
+      if (!voicedNow) return false;
+      if (!H.counted) { H.counted = true; H.n.resumed_in_gap++; }
+      if (H.capped || H.streak >= 2) { if (!H.capped) H.n.half_kept_cap++; H.capped = true; H.sawAudible = true; return false; }   // until a reply finds him quiet
+      H.drop = true; H.streak++; H.n.half_drops++;
+      if (V.player) V.player.port.postMessage({clear: true});
+      if (o.onInterrupt) { try { o.onInterrupt(); } catch (e) {} }
+      log('half_turn_drop', {heard: H.heard.slice(-60)});
+      htLog('half_drop');
+      return true;
+    }
+    function tapDrop() {                               // the page's tap-to-interrupt: the rest of this model turn is not played
+      const H = V.ht; H.drop = true; H.gotAudio = true; H.n.tap_drops = (H.n.tap_drops || 0) + 1;
+      if (V.player) V.player.port.postMessage({clear: true});
+      log('tap_drop'); htLog('tap_drop');
+    }
+    /* its own voice leaking back into the mic comes back as a 1-3 word "turn of his" made of words it has
+       just said ("Barnaby", "Here goes", "the moon" on the harness at echo -20 dB) and gets a reply.
+       A heard turn of <= 3 words, every word among what the avatar said in the last 10 s, that cut its reply (interrupted)
+       while its voice was still on (< 1 s before the transcript), is echo: the reply to it is dropped like a half turn. ?echodrop=0 / echoDrop:false = off. */
+    const normW = t => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}' ]+/gu, ' ').split(/\s+/).filter(Boolean);
+    function htSaid(text) {
+      const H = V.ht, t = now(); H.said = (H.said || []).filter(x => t - x.t < 10000);
+      for (const w of normW(text)) H.said.push({t, w});
+    }
+    function echoCheck() {
+      const H = V.ht; if (o.echoDrop === false) return;
+      const ws = normW(H.heard); if (!ws.length || ws.length > 3) { H.echoSus = false; return; }
+      const t = now(), mine = new Set((H.said || []).filter(x => t - x.t < 10000).map(x => x.w));
+      // echo talks over the avatar: its voice still on ~when his "speech" ended (the transcript lands ~0.7 s later) and the
+      // vendor cut its reply for it; a one-word answer to its question ("Cats or dogs?" "Dogs.") comes after it stopped
+      H.echoSus = t - V.lastAvatarVoicePerf < 1000 && t - (H.lastIntAt || -1e9) < 4000 && ws.every(w => mine.has(w)); H.echoT = t;
+    }
+    function htLog(kind) {
+      const H = V.ht, w = H.heard.split(/\s+/).filter(Boolean).length;
+      H.log.push({t: Math.round(now()), kind, words_in: w}); if (H.log.length > 60) H.log.splice(0, 20);
+    }
+    function htInterrupted() {                          // the vendor cut its reply because it heard him (or the echo)
+      const H = V.ht; H.n.interrupted++; H.lastIntAt = now();
+      if (V.respFirstAudioAt && now() - V.respFirstAudioAt < 1500) H.n.interrupted_early++;
+      htLog('interrupted');
+      if (H.gotAudio && !H.drop) H.streak = 0;
+      H.drop = false; H.gotAudio = false; H.counted = false; H.heard = '';   // his words from here on are the next turn's
+    }
+    function htTurnEnd() {
+      const H = V.ht;
+      if (H.gotAudio && !H.drop) { H.n.replies++; H.streak = 0; if (H.heard.trim() && H.heard.split(/\s+/).filter(Boolean).length <= 2) { H.n.short_in++; htLog('reply_to_short'); } }
+      H.drop = false; H.gotAudio = false; H.heard = ''; H.counted = false;
+    }
     function gemInterrupt(keepQueued) {   // Gemini: a client turn interrupts the generation (one per model turn)
       V.q.n.interrupts++; log('quiet_interrupt');
       if (V.player && !keepQueued) V.player.port.postMessage({clear: true});   // (a length cut lets the words already queued finish)
@@ -1438,6 +1631,7 @@ registerProcessor('avatar-mic-gate', Gate);
       feed: ev => {                                                                                    // test seam
         // test seams: the user's newest utterance as the mic meter measured it; the mock vendor's end of the user's turn
         if (ev && ev.type === 'test.mic_seg') { V.uSeg = null; V.lastSeg = Object.assign({at: now(), level: null, durMs: null, echoFrames: 0}, ev.seg || {}); return; }
+        if (ev && ev.type === 'test.mic_speaking') { V.micSpeaking = !!ev.on; if (ev.on) V.lastMicVoiceCt = ctx.currentTime - (ev.agoS || 0); return; }                                   // convo
         if (ev && ev.type === 'test.mock_user_end') { if (ev.bufs) V.mockBufs = ev.bufs; return onUserEnd(ctx.currentTime); }
         return (GEM ? onGemini : mode === 'live' ? onLive : onRealtime)(ev); },
       renewAt: () => V.renewAt || null, dropped: () => !!V.dropped,
@@ -1446,7 +1640,8 @@ registerProcessor('avatar-mic-gate', Gate);
       speaking: () => V.avatarSpeaking, listening: () => V.micSpeaking || V.serverSpeaking,
       send, state: () => V.state,
       setHardDuplex(on) { if (V.gateNodes) V.gateNodes.g.port.postMessage({hard: !!on}); },
-      openMic(ms) { shieldOff('tap'); if (V.gateNodes) V.gateNodes.g.port.postMessage({openMs: ms || 2500}); return !!V.gateNodes; },   // tap-to-interrupt
+      openMic(ms) { shieldOff('tap'); if (GEM && o.tapDrop !== false && (V.respId || V.serverSpeaking)) tapDrop();   // a tap stops the rest of a Gemini reply too (?tapdrop=0 = off)
+        if (V.gateNodes) V.gateNodes.g.port.postMessage({openMs: ms || 2500}); return !!V.gateNodes; },   // tap-to-interrupt
       get gateNode() { return V.gateNodes ? V.gateNodes.g : null; },
       setMic,        // rec: switch microphones mid-session (no re-dial)
       /* mute. setMicMuted: the page has silenced the mic track; here the gate freezes (learns nothing from silence), anything
@@ -1466,10 +1661,13 @@ registerProcessor('avatar-mic-gate', Gate);
       micMuted: () => V.micMuted, speakerMuted: () => V.spkMuted,
       setQuiet, setTalk, respondNow, quiet: () => ({on: V.q.on, wake: V.q.wake, muted: V.q.muted, ...V.q.n}), canRespond, talk: () => ({...V.talk}),
       lastSegment: () => V.lastSeg || null,
-      stats: () => ({vision_frames: V.frames || 0, gem_tools: GEM ? !!V.gemTools : undefined, mic_rs: V.micRs ? {fir: V.micRs.fir, taps: V.micRs.taps, delay_ms: Math.round(V.micRs.delayMs * 100) / 100, rate: V.micRs.rate} : undefined, gate: V.gate || null, gate_on: !!V.gateNodes, mic_settings: V.micSettings || null, mode, model: V.model || (MOCK ? 'mock' : null), vad: o.vad || null, state: V.state,
+      pcmStats: () => V.pcmSt || null,               // avlat P6
+      turnTaking: () => ({...V.ht.n}),                                                                   // S3a (page stats -> session record)
+      stats: () => ({vision_frames: V.frames || 0, pcm_player: V.pcmSt || undefined, gem_tools: GEM ? !!V.gemTools : undefined, mic_rs: V.micRs ? {fir: V.micRs.fir, taps: V.micRs.taps, delay_ms: Math.round(V.micRs.delayMs * 100) / 100, rate: V.micRs.rate} : undefined, gate: V.gate || null, gate_on: !!V.gateNodes, mic_settings: V.micSettings || null, mode, model: V.model || (MOCK ? 'mock' : null), vad: o.vad || null, state: V.state,
         startup_ms: V.startupMs, create_ms: V.createMs, turns: V.turns.slice(-100), calls: V.calls.slice(-100),
         events: V.events, evlog: V.evlog.slice(window.__avEvlogAll ? 0 : -200), live_seconds: V.liveSeconds, usage_n: V.usage.length,
         mic_muted: V.micMuted, spk_muted: V.spkMuted, quiet: {on: V.q.on, wake: V.q.wake, muted: V.q.muted, ...V.q.n}, shield: {on: V.sh.on, n: V.sh.n, held: V.sh.held, other: V.sh.other}, talk_level: V.talk.level,
+        turntaking: {...V.ht.n, log: V.ht.log.slice(-40)},                                                              // S3a
         prompts: V.prompts.slice(-30).map(p => ({id: p.id, respond: p.respond, state: p.state, why: p.why || undefined,
           wait_ms: p.firedAt ? Math.round(p.firedAt - p.at) : null, audio_ms: p.audioAt ? Math.round(p.audioAt - p.at) : null})),
         usage_tokens: V.usage.reduce((a, u) => [a[0] + (u.input_tokens || 0), a[1] + (u.output_tokens || 0)], [0, 0])}),

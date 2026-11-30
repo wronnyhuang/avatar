@@ -1060,7 +1060,7 @@
       const text = A.text; A.text = '';
       if (!text || heSpeaking()) return null;
       if (bool('avatarSpeaking')) { A.text = text; A.timer = T.set(claimCheck, 800); return null; }   // still talking: after it stops
-      const c = claimsMove(text); if (!c) return null;
+      const c = claimsMove(text, {accept: d.claimAccept !== false}); if (!c) return null;
       const u = V.utts[V.utts.length - 1];
       const t0 = Math.max(u ? u.t0 - 1500 : -1e12, A.t0 - CLAIM_TURN_MS);
       if (actedSince(t0)) return null;
@@ -1091,13 +1091,19 @@
   const RE_PROG = new RegExp(CL_LEAD + '(?:' + BODY_ING + "\\b[^.!?]{0,60}?\\b(?:now|for you|as we speak|up|down|lower|higher|left|right|around|over|back|slowly|gently|nice and \\w+)\\b|" +
     ANY_ING + "\\b[^.!?,;:\\u2014]{0,50}?\\b(?:now|for you)(?= *(?:[.!?,;:\\u2014-]|$)))");
   const RE_ANNOUNCE = /\bhere (?:it )?(?:comes|goes)\b|\bhere we go\b|\bwatch (?:this|me)\b|\bcheck (?:this|it) out\b/;
+  // convo (a question like "can you pick up the box?" -> "I can definitely give that a try for you!" and nothing moved
+  // until the user said "do it"): an unconditional yes to doing it — I can / I'll / let me + try or do it/that/this — is a claim too;
+  // a condition, a question or a later time keeps it an offer. claimAccept:false (voice-tools option) = off
+  const RE_ACCEPT = /\b(?:i can|i'll|i will|let me|i'm going to|i am going to)\b[^.!?]{0,30}?\b(?:give (?:it|that|this) a (?:try|go|shot|whirl)|try (?:it|that|this)\b(?! (?:later|another|some))|do (?:it|that|this)(?: for you| right now| now)?\s*(?:[.!]|$))/;
+  const RE_COND = /\b(?:if|want|would you|should|next time|later|tomorrow|someday|sometime|maybe|might|can't|cannot|couldn't|won't|not)\b|\?/;
   const RE_DONE = /\ball done\b|\b(?:and )?(?:that's|that is) (?:it|done)\b|\bhow was that\b|\bhow did that look\b|\bdid you (?:see|like|catch) (?:that|it)\b|\bthere(?:,| —)? (?:all )?(?:done|finished)\b|\bi(?:'ve| have) (?:just )?(?:done|finished) (?:it|that)\b|\bi just did\b/;
-  function claimsMove(text) {
+  function claimsMove(text, opt) {
     const t = String(text || '').toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
     if (!t) return null;
     let kind = null;
     for (const sent of t.split(/(?<=[.!?])\s*/)) {
       if (!sent) continue;
+      if (!(opt && opt.accept === false) && RE_ACCEPT.test(sent) && !RE_COND.test(sent)) { kind = kind || 'accept'; continue; }
       const done = RE_DONE.test(sent);
       if (!done && RE_OFFER.test(sent)) continue;
       if (done) kind = 'done';

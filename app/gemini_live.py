@@ -27,17 +27,33 @@ BODY_NOTE_PLANNER = (" You really have this body on the user's screen: anything 
                      f"{rtc.ACTION_TOOL}. Never say you can't do something with your body; pass their request on and let it try.")
 VISION_NOTE = (" You also see the user's camera as a low-rate stream of small frames (about two a second): react naturally to "
                "what they do or hold up when it matters, but never narrate the frames or say you are watching a video.")
+# craft (seen in sessions: the same lead-in before each of several board drawings, a word in another language mid-reply): two
+# general craft lines; cfg gemini_craft:true / page ?gcraft=1 = on (default off until measured)
+CRAFT_NOTE = (" Keep it fresh: never reuse a sentence you already said in this call; when you announce the same kind of "
+              "thing again (another drawing, another move), use new words or just do it. Every word you say is English "
+              "unless the user talks to you in another language.")
+
+# with the "parallel" move style Gemini dropped the object call after its short words (3/4 runs on "put on your
+# headphones") and repeated calls; this line (planner sessions, parallel style only) measured 12/12 right calls
+PARALLEL_NOTE = (f" For a request to your body or to one of your things, the {rtc.ACTION_TOOL} or object call belongs to this "
+                 "same reply: your two or three words never end the turn without it, and you make each call once.")
 
 
 def setup_for(mode: str, name: str, what: str, voice: str, character: str, history: list | None = None,
-              planner: bool | None = None) -> dict:
+              planner: bool | None = None, style: str = "callfirst", craft: bool = False,
+              no_interrupt: bool = False) -> dict:   # style (move style), craft, no_interrupt
     model, level = MODES[mode]
     # the thinking model makes no function calls (measured 0/6): it keeps the planner-off session (matchers drive the body)
     planner = rtc.planner_on(planner) and not level
-    s = rtc.realtime_session(name, what, voice, "server", character=character, planner=planner)
+    # the hub's move_style reaches Gemini too (it always got "callfirst": a tool-first turn spoke ~0.85 s later)
+    s = rtc.realtime_session(name, what, voice, "server", character=character, planner=planner,
+                             **({"style": style} if style in rtc.MOVE_STYLES and style != "callfirst" else {}))
     fns = [{"name": t["name"], "description": str(t.get("description", ""))[:1000],
             "parameters": t.get("parameters") or {"type": "object", "properties": {}}} for t in s.get("tools", [])]
     instr = str(s.get("instructions", "")) + ((BODY_NOTE_PLANNER if planner else BODY_NOTE) if not level else "") + VISION_NOTE
+    if planner and style == "parallel":                                         # the measured Gemini fix-up
+        instr += PARALLEL_NOTE
+    instr += CRAFT_NOTE if craft else ""                                        # convo
     if history:
         lines = "\n".join(("Him: " if h.get("role") == "user" else "You: ") + str(h.get("text", ""))[:300] for h in history[-20:])
         instr += "\n\nThe conversation so far (the call reconnected; carry on naturally, do not repeat or mention it):\n" + lines
@@ -54,17 +70,20 @@ def setup_for(mode: str, name: str, what: str, voice: str, character: str, histo
                                                                      "silenceDurationMs": 300, "prefixPaddingMs": 100}},
              # audio + video sessions are capped at ~2 min without it
              "contextWindowCompression": {"slidingWindow": {}}}
+    if no_interrupt:   # convo (opt-in, ?gnoint=1): the user's voice no longer cuts the reply; a tap still does (the page clears it)
+        setup["realtimeInputConfig"]["activityHandling"] = "NO_INTERRUPTION"
     if not level:
         setup["tools"] = [{"functionDeclarations": fns}]   # the thinking model ignores tools (measured 0/6) — leave them off
     return {"setup": setup, "model": model, "planner": planner}
 
 
 async def mint(http: aiohttp.ClientSession, mode: str, name: str, what: str, voice: str, character: str,
-               history: list | None = None, planner: bool | None = None) -> dict:
+               history: list | None = None, planner: bool | None = None,
+               style: str = "callfirst", craft: bool = False, no_interrupt: bool = False) -> dict:
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not key:
         raise rtc.MissingKey("GEMINI_API_KEY", "the Gemini Live voice", "https://aistudio.google.com/apikey")
-    sf = setup_for(mode, name, what, voice, character, history, planner)
+    sf = setup_for(mode, name, what, voice, character, history, planner, style, craft, no_interrupt)
     now = datetime.datetime.now(datetime.timezone.utc)
     iso = lambda d: (now + d).isoformat().replace("+00:00", "Z")
     body = {"uses": 1, "expireTime": iso(datetime.timedelta(minutes=30)), "newSessionExpireTime": iso(datetime.timedelta(minutes=1)),
