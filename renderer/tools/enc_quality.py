@@ -190,6 +190,16 @@ def run_preset(name, src, a, w, h, threads):
             SF.append(ssim(ya[y0:y1, x0:x1], yb[y0:y1, x0:x1]))
             B.append(block_edge_ratio(yb))
             BS.append(block_edge_ratio(ya))
+        # the keyframe "pulse" -- face PSNR on each IDR and the 2 frames after it vs the rest, and the
+        # mean frame-to-frame swing of face PSNR (a periodic softening shows up in both)
+        kidx = [i for i, k in enumerate(keys) if k]
+        near = {i + d for i in kidx for d in (0, 1, 2)}
+        PFn = [PF[i - sk] for i in range(sk, n) if i in near]
+        PFf = [PF[i - sk] for i in range(sk, n) if i not in near]
+        r.update(idr_dip_db=round(float(np.mean(PFf) - np.mean(PFn)), 2) if PFn and PFf else 0.0,
+                 face_psnr_swing_db=round(float(np.mean(np.abs(np.diff(PF)))), 3) if len(PF) > 1 else None,
+                 face_ssim_p10=round(float(np.percentile(SF, 10)), 4), idr_count=len(kidx),
+                 bytes_max=int(sz.max()) if len(sz) else None)
         r.update(scored=len(P), psnr_y=round(float(np.mean(P)), 2), ssim_y=round(float(np.mean(S)), 4),
                  face_psnr=round(float(np.mean(PF)), 2), face_ssim=round(float(np.mean(SF)), 4),
                  face_psnr_p10=round(float(np.percentile(PF, 10)), 2),

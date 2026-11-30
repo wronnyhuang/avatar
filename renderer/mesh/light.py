@@ -232,15 +232,23 @@ class MeshLight:
                 np.savez(tmp, cube=cube, amb=amb); os.replace(tmp, path)
         dirs, wsa = _cube_dirs(res)
         rad = cube.reshape(-1, 3)
-        lat, ldirs = self._prefilter(rad, dirs, wsa)
-        # calibration: the probe's cosine irradiance (what a rough surface would see) vs setAmbient (what the mesh and
-        # Muse are lit with) over the same directions; the probe keeps its direction structure, the level is the room's
-        irr = lat[-1].reshape(-1, 3)
         la = lambda x: x @ np.array([0.2126, 0.7152, 0.0722])
         ambL = la(amb.reshape(-1, 3))
-        irrC = la(self._cos_at(rad, dirs, wsa, dirs[::7]))
-        self.probe_calib = float(np.mean(ambL[::7])/max(np.mean(irrC), 1e-6))
-        lat = np.clip(np.nan_to_num(lat, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 6.0e4)   # render6: fp16-safe, finite
+
+        def prefilter():
+            lat, ldirs = self._prefilter(rad, dirs, wsa)
+            # calibration: the probe's cosine irradiance (what a rough surface would see) vs setAmbient (what the mesh
+            # and Muse are lit with) over the same directions; the probe keeps its direction structure, the level is
+            # the room's
+            irrC = la(self._cos_at(rad, dirs, wsa, dirs[::7]))
+            calib = float(np.mean(ambL[::7])/max(np.mean(irrC), 1e-6))
+            lat = np.clip(np.nan_to_num(lat, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 6.0e4)   # fp16-safe, finite
+            return {"lat": lat, "calib": calib}
+        # the prefilter (~4.8 s of numpy) from disk on the next start, keyed by the probe's own data
+        from diskmemo import memo
+        z = memo("probe_pf", (hashlib.sha1(cube.tobytes() + amb.tobytes()).hexdigest(), int(self.c["probe_w"]),
+                              ROUGH_LAYERS, res), prefilter, src_file=__file__)
+        lat, self.probe_calib = z["lat"], float(z["calib"])
         if not np.isfinite(self.probe_calib) or self.probe_calib <= 0.0:
             self.probe_calib = 1.0
         w, h = lat.shape[2], lat.shape[1]

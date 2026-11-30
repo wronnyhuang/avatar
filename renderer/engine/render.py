@@ -325,6 +325,8 @@ class Engine:
         path = self.bg_path()
         if os.path.exists(path):
             arr = np.load(path, mmap_mode="r")
+        elif os.environ.get("AVATAR_NO_BAKE") == "1":      # a compile-only precompile engine (never drawn)
+            arr = np.zeros((self.h, self.w, 8), np.float32)
         else:
             arr = self.bake_bg(spp)
             tmp = path + f".tmp{os.getpid()}.npy"

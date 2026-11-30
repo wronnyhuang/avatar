@@ -658,7 +658,17 @@ class HairRenderer:
     # ------------------------------------------------------------------ helpers
     @staticmethod
     def _mass_depth(pos, depth_m, nb=(18, 36)):
-        """render5: per strand 0..1 = how far below the groom's outer shell its outer 70 % lies (lock-on-lock)."""
+        """render5: per strand 0..1 = how far below the groom's outer shell its outer 70 % lies (lock-on-lock).
+        From disk on the next start (diskmemo, keyed by the strands' own bytes; bit-identical)."""
+        import hashlib
+        from diskmemo import memo
+        pos = np.ascontiguousarray(pos)
+        return memo("hair_mass", (hashlib.sha1(pos.tobytes()).hexdigest(), str(pos.dtype), pos.shape, float(depth_m),
+                                  tuple(nb)), lambda: {"d": HairRenderer._mass_depth_calc(pos, depth_m, nb)},
+                    src_file=__file__)["d"]
+
+    @staticmethod
+    def _mass_depth_calc(pos, depth_m, nb=(18, 36)):
         S, P = pos.shape[:2]
         pts = pos.reshape(-1, 3)
         c = pos[:, 0, :].mean(0) - np.array([0.0, 0.02, 0.0])

@@ -81,6 +81,18 @@ RIG_TIMEOUT_S = 2.0              # no rig vector for this long: the server's own
 FADE_IN_S, FADE_OUT_S = 0.20, 0.50
 POSE_TIMEOUT_S = 1.5             # the old pose path's hold
 
+# a rig vector may name LIVE columns (reflexes the page computed while the avatar is not speaking:
+# gaze, attention head turns, wave-back / nod-back).  Frames are rendered ~lookahead behind the newest vector, so for
+# those columns the frame takes the vector at tj + lead instead of at tj, lead = the headroom the history has had over
+# the last LIVE_WIN_S (a low quantile, slew-limited), so vectors arriving in request bursts do not make it hold-and-jump;
+# past the newest stamp it is the newest.  The damped step below still smooths them.
+# AVATAR_RIG_LIVE=0: the live list is ignored; =newest: the newest vector itself (more lead, more burst jitter).
+RIG_LIVE_MODE = __import__("os").environ.get("AVATAR_RIG_LIVE", "lead")
+RIG_LIVE_ON = RIG_LIVE_MODE != "0"
+LIVE_WIN_S = 1.0
+LIVE_SLEW = (0.003, 0.003)       # s per frame the lead may fall / rise
+LIVE_Q = 0.05                    # the headroom quantile the lead follows (0 = the minimum: smoother, ~20 ms less gain)
+
 RIG_IDX = np.array([IDX[p] for p in RIG_PARAMS], int)
 _SMOOTH = np.array([FAST.get(p, SMOOTH_S) for p in RIG_PARAMS], "f4")
 _PER_RIG = np.array([RIG_PARAMS.index(p) for p in PERIODIC], int)    # body: PERIODIC positions in RIG_IDX
@@ -220,6 +232,10 @@ class RigMixer:
         self.x = None; self.v = None; self.t_prev = None
         self.pose = {}; self.pose_at = 0.0
         self.n_rig = 0
+        self.live = None                         # PARAMS indices the newest vector marks live (None = none)
+        self.live_on = RIG_LIVE_ON
+        self.live_mode = RIG_LIVE_MODE
+        self.live_lead = None; self.live_win = collections.deque()
 
     def set_character(self, character):
         self.point_hand = point_moves_hand(character)
@@ -230,7 +246,8 @@ class RigMixer:
         self.map_idx = np.array([IDX[n] if n in IDX else -1 for n in names], int)
 
     # ---------------------------------------------------------------- in
-    def push_rig(self, t, values, now, names=None):
+    def push_rig(self, t, values, now, names=None, live=None):
+        """live: positions in this vector (its names order) of the columns to take live; None/[] = none."""
         a = np.asarray(values, "f4").ravel()
         if names:
             if list(names) != self.names:
@@ -277,6 +294,7 @@ class RigMixer:
             if self.x is not None:
                 self.x[_PER_RIG] -= shift
         self.hist.append((t, row))
+        self.live = self._live_idx(live, n) if live else None
         while len(self.hist) > 2 and self.hist[0][0] < t - 3.0:
             self.hist.popleft()
         if self.last_rig_at is None or now - self.last_rig_at > RIG_TIMEOUT_S:
@@ -284,6 +302,20 @@ class RigMixer:
         self.last_rig_at = now
         self.n_rig += 1
         return True
+
+    def _live_idx(self, live, n):
+        try:
+            key = (id(self.map_idx), n, tuple(int(i) for i in live))
+        except (TypeError, ValueError):
+            return None
+        if getattr(self, "_live_key", None) == key:       # the page sends the same list every tick
+            return self._live_cache
+        pos = np.array(key[2], int)
+        pos = pos[(pos >= 0) & (pos < n)]
+        idx = self.map_idx[pos]
+        idx = np.unique(idx[idx >= 0])
+        self._live_key, self._live_cache = key, (idx if idx.size else None)
+        return self._live_cache
 
     def push_pose(self, raw, now):
         pose = {}
@@ -324,6 +356,25 @@ class RigMixer:
         u = (tj - t0)/max(t1 - t0, 1e-6)
         return a + (b - a)*u
 
+    def _live_target(self, tj):
+        """the row for the live columns of frame tj (see LIVE_WIN_S)."""
+        newest = self.hist[-1][0]
+        if self.live_mode == "newest":
+            return self.hist[-1][1]
+        w = self.live_win
+        if w and tj < w[-1][0]:
+            w.clear()
+        w.append((tj, newest - tj))
+        while w[0][0] < tj - LIVE_WIN_S:
+            w.popleft()
+        hs = sorted(h for _, h in w)                    # a low quantile of the headroom over the window
+        m = hs[int(LIVE_Q*(len(hs) - 1))]
+        if self.live_lead is None:
+            self.live_lead = m
+        else:
+            self.live_lead += min(max(m - self.live_lead, -LIVE_SLEW[0]), LIVE_SLEW[1])
+        return self._target(tj + max(0.0, self.live_lead))
+
     def apply(self, params, tj, now):
         params = np.asarray(params, "f4")
         base = params.copy() if params.size >= NPARAMS else np.concatenate([params, np.zeros(NPARAMS - params.size, "f4")])
@@ -337,6 +388,11 @@ class RigMixer:
         out = base
         if w > 0.0:
             tgt = self._target(tj)
+            if tgt is not None and self.live is not None and self.live_on and tj < self.hist[-1][0]:
+                tgt = tgt.copy()                                # live columns ahead of the timeline
+                tgt[self.live] = self._live_target(tj)[self.live]
+            elif self.live_lead is not None:
+                self.live_lead = None; self.live_win.clear()
             if tgt is not None:
                 tgt = map_legacy(tgt, tj, self.point_hand)
                 cur = tgt[RIG_IDX]

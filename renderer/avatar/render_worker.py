@@ -151,8 +151,125 @@ def _motion2_hook(be):
     return box
 
 
-def main(conn, character, width, height, backend, opts, rt_tree=None, warmup=3):
+def glcache_dir(character):
+    """the NVIDIA shader disk cache of this character's render workers: $TA_OUT/glcache/<character>, or
+    None (off: AVATAR_GLCACHE=0, no TA_OUT, or __GL_SHADER_DISK_CACHE_PATH set by hand).  One directory per character
+    because the driver keeps ONE cache file per directory and locks it for the life of the process that opened it
+    first: a second GL process at the same time (the cloud's second engine, a background precompile, another tool on
+    the same python) writes a side file that later starts never read (measured on the K620: bear compiled beside a
+    running fox engine was cold again, 40 s, on the next start).  Under the service's cache dir, not ~/.cache, so a
+    clean-up of the home cache does not make every character cold."""
+    if os.environ.get("AVATAR_GLCACHE", "1") == "0" or not os.environ.get("TA_OUT"):
+        return None
+    if os.environ.get("__GL_SHADER_DISK_CACHE_PATH") and not os.environ.get("AVATAR_GLCACHE_SET"):
+        return None
+    return os.path.join(os.environ["TA_OUT"], "glcache", str(character).replace("/", "_"))
+
+
+def glcache_prune(root, keep, max_mb=None):
+    """Bound $TA_OUT/glcache: while the total is over AVATAR_GLCACHE_MB (200), delete whole character directories,
+    least recently written first, never `keep` (the one about to be used).  A directory another process still has open
+    is safe to delete (its open file lives on until it exits; the next start of that character is cold again)."""
+    import shutil
+    max_b = float(max_mb if max_mb is not None else os.environ.get("AVATAR_GLCACHE_MB", "200")) * 1024 * 1024
+    try:
+        ents = []
+        for nm in os.listdir(root):
+            d = os.path.join(root, nm)
+            if not os.path.isdir(d):
+                continue
+            size, newest = 0, 0.0
+            for dp, _, fs in os.walk(d):
+                for f in fs:
+                    try:
+                        st = os.stat(os.path.join(dp, f))
+                    except OSError:
+                        continue
+                    size += st.st_size
+                    newest = max(newest, st.st_mtime)
+            ents.append((newest, size, d))
+        total = sum(e[1] for e in ents)
+        for newest, size, d in sorted(ents):
+            if total <= max_b:
+                break
+            if os.path.basename(d) == keep:
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            total -= size
+            print(f"[glcache] pruned {os.path.basename(d)} ({size / 1e6:.1f} MB; total over the bound)", file=sys.stderr,
+                  flush=True)
+    except OSError:
+        pass
+
+
+_GLC_OWNER = []      # the open fd of this process's owner lock (held for the life of the worker)
+
+
+def glcache_own(d, wait_s):
+    """take glcache/<c>/owner.lock (flock, released when this process exits), waiting up to `wait_s` for
+    another process that still has the directory open (the cloud link's bridge renderer being stopped for the hub
+    link's session, a one-shot precompile yielding): a second GL process on the same directory writes a side file and
+    compiles cold (K620, muse: 76 s instead of ~2.5 s, measured when the hub link started muse 2 s before the bridge's
+    muse renderer had exited).  -> seconds waited (the lock is ours), or -1 (still busy after wait_s: go on anyway, the
+    old behaviour).  Off: AVATAR_GLCACHE_WAIT_S=0 (no lock)."""
+    import fcntl
+    if wait_s <= 0:
+        return None
+    try:
+        fd = os.open(os.path.join(d, "owner.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return None
+    t0 = mono()
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _GLC_OWNER.append(fd)
+            return round(mono() - t0, 2)
+        except OSError:
+            if mono() - t0 >= wait_s:
+                os.close(fd)
+                return -1
+            time.sleep(0.1)
+
+
+def glcache_setup(character, wait_s=None):
+    """Point this process's NVIDIA shader cache at the character's own directory (before the first GL context)."""
+    d = glcache_dir(character)
+    if d is None:
+        return None
+    try:
+        os.makedirs(d, exist_ok=True)
+        glcache_prune(os.path.dirname(d), os.path.basename(d))
+    except OSError:
+        return None
+    if wait_s is None:
+        wait_s = float(os.environ.get("AVATAR_GLCACHE_WAIT_S", "10"))
+    w = glcache_own(d, wait_s)
+    if w is not None and (w < 0 or w > 0.05):
+        print(f"[glcache] {character}: " + (f"another process kept the cache dir for {wait_s:.0f} s; going on (cold)"
+                                           if w < 0 else f"waited {w} s for another process to leave the cache dir"),
+              file=sys.stderr, flush=True)
+    os.environ["__GL_SHADER_DISK_CACHE_PATH"] = d
+    os.environ["AVATAR_GLCACHE_SET"] = "1"         # this process set it (a child of ours may set its own)
+    return d
+
+
+def main(conn, character, width, height, backend, opts, rt_tree=None, warmup=3, precompile=None):
+    """precompile: None = a session's engine; "bake" / "nobake" = the server's background precompile:
+    build the engine (programs compiled into the shader cache; "bake" also bakes a missing background, "nobake" uses
+    a blank one and never draws), send "ready", exit.  Runs at nice AVATAR_PRECOMPILE_NICE (19) beside a session,
+    nice 10 with the server idle ("bake")."""
     send_lock = threading.Lock()
+    glc = glcache_setup(character)
+    if precompile:
+        try:
+            os.nice(int(os.environ.get("AVATAR_PRECOMPILE_NICE", "19")) if precompile == "nobake" else 10)
+        except (OSError, ValueError):
+            pass
+        os.environ["AVATAR_PREWARM"] = "0"
+        if precompile == "nobake":
+            os.environ["AVATAR_NO_BAKE"] = "1"
+        warmup = 0
 
     def send(*msg):
         with send_lock:
@@ -183,8 +300,12 @@ def main(conn, character, width, height, backend, opts, rt_tree=None, warmup=3):
                 "warm_ms": [round(x, 1) for x in warm], "gpu": gpu_name(), "pid": os.getpid(), "bg_cached": cached,
                 "preset": getattr(be, "preset", None), "tiers": getattr(be, "tier_names", None),
                 "adaptive": getattr(be, "ctl", None) is not None,
-                "surfaces": list(getattr(be, "surface_names", lambda: [])())}      # live surfaces it draws
+                "surfaces": list(getattr(be, "surface_names", lambda: [])()),      # live surfaces it draws
+                "glcache": glc,                                                     # rstart
+                "init_times": dict(getattr(getattr(be, "eng", be), "init_times", {}) or {})}
         send("ready", info)
+        if precompile:
+            return
     except Exception:
         send("error", "backend init failed: " + traceback.format_exc()[-1500:])
         return
@@ -336,6 +457,9 @@ def main(conn, character, width, height, backend, opts, rt_tree=None, warmup=3):
 
     th = threading.Thread(target=encoder_loop, daemon=True)
     th.start()
+    # report the adaptive tier (render scale / uRQ ladder step) whenever it changes; AVATAR_TIER_STATS=0 off
+    tier_of = (lambda: be.tier_now) if (hasattr(type(be), "tier_now") and os.environ.get("AVATAR_TIER_STATS", "1") != "0") else None
+    tier_box = [None, 0]
     try:
         while True:
             msg = conn.recv()
@@ -370,6 +494,17 @@ def main(conn, character, width, height, backend, opts, rt_tree=None, warmup=3):
                         m2box[0] = None
                     rms = 1000 * (mono() - t)
                     send("rendered", j, rms)
+                if tier_of is not None:                 # the adaptive tier actually drawn, on change
+                    try:
+                        tn = tier_of()
+                        if tn != tier_box[0]:
+                            tier_box[1] += tier_box[0] is not None
+                            tier_box[0] = tn
+                            names = getattr(be, "tier_names", None) or []
+                            send("tier", {"tier": names[tn] if isinstance(tn, int) and 0 <= tn < len(names) else tn,
+                                          "index": tn, "of": len(names), "switches": tier_box[1]})
+                    except Exception:
+                        tier_of = None
                 sync = enc_sync()
                 if sync:
                     enc_done.clear()

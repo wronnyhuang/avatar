@@ -53,12 +53,13 @@ uniform ivec2 uRoiTiles;
 uniform vec2  uRoiOrg;       // output px of the ROI layer's pixel (0,0)
 uniform float uRoiScale, uScale, uTilePx;
 uniform vec2  uRoiRes;
+uniform vec2  uOrgI;         // output px of the internal layer's pixel (0,0) (internal = (o - uOrgI)*uScale)
 flat out float vTStart;
 void main(){
   ivec2 tc = ivec2(gl_VertexID % uRoiTiles.x, gl_VertexID / uRoiTiles.x);
   vec2 cRoi = (vec2(tc) + 0.5)*uTilePx;                       // ROI px
   vec2 cOut = uRoiOrg + cRoi/uRoiScale;                       // output px
-  vec4 m = texelFetch(uMask, ivec2(floor(cOut*uScale/8.0)), 0);
+  vec4 m = texelFetch(uMask, max(ivec2(floor((cOut - uOrgI)*uScale/8.0)), ivec2(0)), 0);
   gl_PointSize = uTilePx;
   vTStart = (m.g > 0.5) ? max(m.r - 0.12, 0.2) : -1.0;
   gl_Position = (m.b < 0.5) ? vec4(4.0, 4.0, 0.0, 1.0) : vec4(cRoi/uRoiRes*2.0 - 1.0, 0.0, 1.0);
@@ -70,12 +71,14 @@ void main(){
 uniform sampler2D uMask;
 uniform ivec2 uTiles;
 uniform vec2  uTileOut;     // output pixels per tile (8 / scale)
+uniform vec2  uOrgI;        // output px of internal pixel (0,0)
 void main(){
   int id = gl_InstanceID;
   ivec2 tc = ivec2(id % uTiles.x, id / uTiles.x);
   float m = texelFetch(uMask, tc, 0).b;
   vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
-  vec2 px = min((vec2(tc) + corner)*uTileOut, uRes);
+  vec2 px = min(uOrgI + (vec2(tc) + corner)*uTileOut, uRes);
+  px = mix(px, vec2(0.0), vec2(equal(tc + ivec2(corner), ivec2(0))));      // the first tile still starts at 0
   gl_Position = (m < 0.5) ? vec4(4.0, 4.0, 0.0, 1.0) : vec4(px/uRes*2.0 - 1.0, 0.0, 1.0);
 }
 #endif
@@ -99,6 +102,7 @@ uniform float uFl;
 uniform float uReproj;       // 1 = also try the history reprojected by the head's rigid motion (pose textures)
 uniform vec2  uJit;          // this frame's jitter in internal pixels, 0..1
 uniform float uScale;        // internal / output
+uniform vec2  uOrgI;         // output px of internal pixel (0,0): internal = (o - uOrgI)*uScale
 uniform float uInvSpp, uAlpha, uAlphaMiss, uGamma, uReset;
 uniform vec4  uRoiBox;       // x0, y0, x1, y1 output px (GL, bottom-up); x1 <= x0: no ROI
 uniform float uRoiScale, uRoiFeather;
@@ -148,10 +152,10 @@ void currentOf(sampler2D tc, sampler2D td, vec2 res, float sc, vec2 org, vec2 o,
 void main(){
   ivec2 op = ivec2(gl_FragCoord.xy);
   vec2 o = gl_FragCoord.xy;
-  ivec2 tile = ivec2(floor(o*uScale/8.0));
+  ivec2 tile = max(ivec2(floor((o - uOrgI)*uScale/8.0)), ivec2(0));
   if(texelFetch(uMask, tile, 0).g < 0.5){ outC = vec4(0.0); outD = vec4(0.0); return; }
   vec4 cur, curD, bmin, bmax; bool hit;
-  currentOf(uCur, uCurD, uResI, uScale, vec2(0.0), o, cur, curD, bmin, bmax, hit);
+  currentOf(uCur, uCurD, uResI, uScale, uOrgI, o, cur, curD, bmin, bmax, hit);
   if(uRoiBox.z > uRoiBox.x){
     vec2 e = min(o - uRoiBox.xy, uRoiBox.zw - o);
     float f = clamp(min(e.x, e.y)/uRoiFeather, 0.0, 1.0);
@@ -194,7 +198,7 @@ void main(){
       }
     }
   }
-  ivec2 htile = ivec2(floor(hpix*uScale/8.0));
+  ivec2 htile = max(ivec2(floor((hpix - uOrgI)*uScale/8.0)), ivec2(0));
   bool valid = uReset < 0.5 && texelFetch(uMaskPrev, tile, 0).g > 0.5 && texelFetch(uMaskPrev, htile, 0).g > 0.5;
   if(!valid){
     outC = cur; outD = vec4(curD.r, 0.0, 0.0, 1.0);
@@ -227,6 +231,7 @@ uniform float uP[NPARAMS];
 out vec4 fragColor;
 uniform sampler2D uLive, uVol, uChar, uCharD, uMask;
 uniform float uFocus, uDofK, uPxScale, uInvSpp, uScale;
+uniform vec2  uOrgI;        // R3
 uniform int   uFrame;
 uniform vec3 uCamPos, uCamU, uCamV, uCamW;
 uniform float uFl;
@@ -272,7 +277,7 @@ void main(){
   vec3 vol = 0.25*(texture(uVol, uv + px*vec2(0.75,0.25)).rgb + texture(uVol, uv + px*vec2(-0.25,0.75)).rgb
                  + texture(uVol, uv + px*vec2(-0.75,-0.25)).rgb + texture(uVol, uv + px*vec2(0.25,-0.75)).rgb);
   vec4 ch = vec4(0.0); float dd = 0.0;
-  ivec2 tile = ivec2(floor(gl_FragCoord.xy*uScale/8.0));
+  ivec2 tile = max(ivec2(floor((gl_FragCoord.xy - uOrgI)*uScale/8.0)), ivec2(0));
   if(texelFetch(uMask, tile, 0).g > 0.5){
     vec4 c0 = texture(uChar, uv)*uInvSpp;
     vec4 d0v = texture(uCharD, uv)*uInvSpp;

@@ -136,6 +136,13 @@ def relief(kind):
     """(rgba float32 [H,W,4] = gx, gy, h, var ; tile (x, y) in pitches) for a weave kind, cached."""
     if kind in _TEX:
         return _TEX[kind]
+    from diskmemo import memo        # the same tiles from disk on the next start (bit-identical)
+    z = memo("cloth_relief", (kind,), lambda: dict(zip(("out", "tile"), _relief(kind))), src_file=__file__)
+    _TEX[kind] = (z["out"], tuple(np.asarray(z["tile"]).tolist()))
+    return _TEX[kind]
+
+
+def _relief(kind):
     from scipy.ndimage import gaussian_filter
     if kind == "knit":
         h, var, tile, P = _knit()
@@ -152,8 +159,7 @@ def relief(kind):
     gx = (np.roll(h, -1, 1) - np.roll(h, 1, 1))*0.5*P
     gy = (np.roll(h, -1, 0) - np.roll(h, 1, 0))*0.5*P
     out = np.stack([gx, gy, h, np.clip(var, 0, 1)], -1).astype(np.float32)
-    _TEX[kind] = (out, tile)
-    return _TEX[kind]
+    return out, tile
 
 
 # ---------------------------------------------------------------------------------------------- material setup

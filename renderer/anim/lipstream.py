@@ -58,8 +58,24 @@ NET_AFTER = NET_PATH.with_name("viseme_net_after.bin")          # delays 67 to 1
 
 
 def net_for(total: int) -> Path:
-    """total = A - 2 L in steps, the net's context past the sound shown."""
+    """total = A - 2 L in steps, the net's context past the sound shown.
+    AVATAR_VISEME_NET = a weights file name next to viseme_net.bin (or a path) replaces the middle net
+    (unset / '' / '0' = the shipped viseme_net.bin)."""
+    if NET_ALT is not None and 0 < total <= 4:
+        return NET_ALT
     return NET_BEFORE if total <= 0 else NET_PATH if total <= 4 else NET_AFTER
+
+
+def _net_alt() -> Path | None:
+    import os
+    v = os.environ.get("AVATAR_VISEME_NET", "").strip()
+    if v in ("", "0", "off", "viseme_net.bin"):
+        return None
+    p = Path(v) if "/" in v else NET_PATH.with_name(v if v.endswith(".bin") else f"viseme_net_{v}.bin")
+    return p if p.is_file() else None
+
+
+NET_ALT = _net_alt()
 SEALED = 0.9        # at this press the rig needs lip_open exactly 0
 
 FAST_COLS = [L[n] for n in ("lip_open", "teeth_gap", "tongue_tip", "tongue_dental", "tongue_back")]
@@ -469,9 +485,19 @@ class StreamingLipAnimator(StreamingAnimator):
         self._zero_steps = self._zero_steps + 1 if self._zero_hops >= STEP_HOPS else 0
         self.lips.step(fast, slow, close, tuck, self._zero_steps >= self._zero_need, now)
         self._fine = fast
+        if self.step_lips is not None:      # the 60 Hz mouth, for frames between 30 fps rows
+            self.step_lips[self._mel_hops // STEP_HOPS] = self.lips.params().astype(np.float32)
 
     _fine = np.eye(23)[0]
     _zero_hops = 0
+    step_lips = None        # {model step: 11 lip columns} when a LiveCore asks for the 60 Hz mouth
+
+    def keep_steps(self) -> dict:
+        """Start recording the lip columns after every model step (step m = the mouth latched when audio reached
+        400 m samples; row i is step A_used + 2 i).  The caller prunes the dict."""
+        if self.step_lips is None:
+            self.step_lips = {self._mel_hops // STEP_HOPS: self.lips.params().astype(np.float32)}
+        return self.step_lips
 
     def _release(self) -> list[FrameOut]:
         out: list[FrameOut] = []

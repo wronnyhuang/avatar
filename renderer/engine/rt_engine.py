@@ -306,6 +306,9 @@ class RTEngine(render.Engine):
 
         # --- targets
         tex = lambda size, comps=4, dtype="f4", filt=True: self._tex(size, comps, dtype, filt)
+        # map output px -> internal px the way the march's camRay does (one scale ih/h for both axes + an x
+        # origin), not iw/w for both (ih = round(h*s) is inexact: q75 at 270p drew the face ~0.5 px low). 0 = old mapping
+        self.scale2d = os.environ.get("AVATAR_RT_SCALE2D", "1") != "0"
         # the character-side targets exist once per tier (internal resolution); without tiers, one level
         scales = [self.scale]
         if P_["tiers"] and self.taa:
@@ -454,11 +457,16 @@ class RTEngine(render.Engine):
         self.set(self.p_res, "uResI", (self.iw, self.ih))
         for p in (self.p_mask, self.p_char, self.p_res):
             self.set(p, "uTiles", (self.tw, self.th))
-        self.set(self.p_res, "uTileOut", (TILE*self.w/self.iw, TILE*self.h/self.ih))
+        if self.scale2d:        # camRay's internal pixel = (o - org)*ih/h, org = (w/2 - iw/2 * h/ih, 0)
+            sI = self.ih/self.h; org = (0.5*self.w - 0.5*self.iw/sI, 0.0)
+            self.set(self.p_res, "uTileOut", (TILE/sI, TILE/sI))
+        else:
+            sI = self.iw/self.w; org = (0.0, 0.0)
+            self.set(self.p_res, "uTileOut", (TILE*self.w/self.iw, TILE*self.h/self.ih))
         for p in (self.p_res, self.p_comp):
-            self.set(p, "uScale", self.iw/self.w)
+            self.set(p, "uScale", sI); self.set(p, "uOrgI", org)
         if self.p_roi is not None:
-            self.set(self.p_roi, "uScale", self.iw/self.w)
+            self.set(self.p_roi, "uScale", sI); self.set(self.p_roi, "uOrgI", org)
         self.set(self.p_pre, "uTileEps", 0.022*1080.0/self.ih)
         if self.look:       # the lowest of several tiers gives up the wide occlusion taps
             wide = 0.0 if (len(self.levels) > 1 and self.tier == 0) else 1.0
@@ -647,6 +655,8 @@ class RTEngine(render.Engine):
         path = os.path.join(d, name + ".npy")
         if os.path.exists(path):
             arr = np.load(path, mmap_mode="r")
+        elif os.environ.get("AVATAR_NO_BAKE") == "1":      # a compile-only precompile engine (never drawn)
+            arr = np.zeros((h, w, 8), np.float32)
         else:
             ctx, mgl = self.ctx, self.mgl
             t0 = time.time()
