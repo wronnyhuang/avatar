@@ -16,9 +16,10 @@ const base = rel => execFileSync('git', ['show', `${BASE}:${rel}`], {cwd: ROOT, 
 try { base('app/motion.js'); } catch (e) { console.log(`SKIP: no git checkout with ${BASE} (${String(e.message).split('\n')[0]})`); process.exit(0); }
 // the gaze split is a deliberate behaviour change of the rules path; this identity proof runs with its switch off
 // (?gazesplit=0, which the base build does not read) — so it also proves that gazesplit=0 IS the old motion, byte for byte.
-globalThis.location = {search: '?gazesplit=0&sitnear=0'};   // sitnear off too (the unnamed-place sit rule)
+globalThis.location = {search: '?gazesplit=0&sitnear=0&pfs=0&blink2=0&thinkcalm=0&emoNegVeto=0&camdir=0&glance=0'};   // + the prior de-jitter (M2), blink / breath (M7), think calm, neg veto off; sitnear off too (the unnamed-place sit rule)
 globalThis.AvatarMovesLib = loadSrc(cur('app/moves.js'));
 if (cur('app/moves.js') !== base('app/moves.js')) console.log('note: app/moves.js differs from base');
+{ const L = globalThis.AvatarMovesLib; if (L.setKwBound) L.setKwBound(false); if (L.setUnkStyle) L.setUnkStyle(false); }   // whole-word styles / unknown style -> planner, off
 const Mnew = loadSrc(cur('app/motion.js')), Mold = loadSrc(base('app/motion.js'));
 const Pnew = loadSrc(cur('app/perform.js')), Pold = loadSrc(base('app/perform.js'));
 let fails = 0, passes = 0;
@@ -118,5 +119,22 @@ const diff = (a, b) => { for (let i = 0; i < Math.max(a.length, b.length); i++) 
 const nctl = o0.filter(x => x.startsWith('ctl ')).length;
 check(`perform.js without the planner option: ${o0.length} records (${nctl} control messages) byte-identical to base`, !diff(o0, o1), diff(o0, o1));
 check(`perform.js with planner 'current' (+ a semState that must not be read): byte-identical to base`, !diff(o0, o2), diff(o0, o2));
+// 3. OFF = the base code (GBASE, default da84669) — claimsMove with accept:false (?claimaccept=0) on a sentence corpus; and the
+//    opt-in switches (?echodrop, ?halfturn, ?gcraft, ?gnoint) are off when the URL / config does not name them.
+{
+  const GBASE = process.env.GBASE || 'da84669';
+  const gb = rel => execFileSync('git', ['show', `${GBASE}:${rel}`], {cwd: ROOT, encoding: 'utf8', maxBuffer: 64 << 20});
+  const Vn = loadSrc(cur('app/voicetools.js')), Vo = loadSrc(gb('app/voicetools.js'));
+  const SENT = ['I can definitely give that a try for you!', 'Let me try that.', "I'll do it.", 'If you want, I can give it a try.', 'Here I go!',
+    "I'm spinning around for you now.", 'All done! How was that?', 'I could try that later.', 'Sure, I can do that.', 'Watch this!', 'Would you like me to try?',
+    'I will do that for you.', "Okay, I'm going to try it.", 'That was fun.', "I can't do that, sorry."];
+  const cd = SENT.filter(x => JSON.stringify(Vn.claimsMove(x, {accept: false})) !== JSON.stringify(Vo.claimsMove(x)));
+  check(`claimsMove accept:false = ${GBASE} on ${SENT.length} sentences`, cd.length === 0, cd.join(' | '));
+  const pg = cur('app/page.html');
+  check('page: echodrop / halfturn / gcraft / gnoint are off unless named',
+    /echoDrop: Q\.get\('echodrop'\) === '1'/.test(pg) && /const HALFTURN_DEFAULT = false;/.test(pg) &&
+    /gemCraft: Q\.get\('gcraft'\) === null \? undefined/.test(pg) && /gemNoInt: Q\.get\('gnoint'\) === null \? undefined/.test(pg) &&
+    /hub\.cfg\.get\("gemini_craft"\) is True/.test(cur('app/app.py')) && /hub\.cfg\.get\("gemini_no_interrupt"\) is True/.test(cur('app/app.py')));
+}
 console.log(`sem_page_offmode_test: ${passes} passed, ${fails} failed`);
 process.exit(fails);

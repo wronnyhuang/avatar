@@ -340,6 +340,11 @@
     if (x === undefined || x === null || x === '') return 1;
     if (Number.isFinite(+x)) return clamp(+x, 0.3, 3);
     const s = String(x).toLowerCase();
+    if (KWBOUND) {   // whole words (?kwbound=0 = the old substring tests)
+      if (kwAny(s, ['very slow', 'super slow', 'really slow', 'veryslow'])) return 0.4; if (kwAny(s, ['slow', 'slowly', 'slower', 'slowmotion', 'slowest'])) return 0.6;
+      if (kwAny(s, ['very fast', 'super fast', 'really fast', 'very quick', 'super quick'])) return 2.2; if (kwAny(s, ['fast', 'faster', 'quick', 'quickly', 'quicker', 'rapid', 'rapidly', 'fastest', 'quickest'])) return 1.6;
+      return 1;
+    }
     if (/very\s*slow|super\s*slow/.test(s)) return 0.4; if (/slow/.test(s)) return 0.6;
     if (/very\s*fast|super\s*fast|really\s*fast/.test(s)) return 2.2; if (/fast|quick|rapid/.test(s)) return 1.6;
     return 1;
@@ -348,6 +353,10 @@
     if (x === undefined || x === null || x === '') return dflt;
     if (Number.isFinite(+x)) return clamp(+x, 0, 1);
     const s = String(x).toLowerCase();
+    if (KWBOUND) {   // whole words ("slow" is no "low")
+      if (kwAny(s, ['tiny', 'little', 'small', 'low', 'short', 'lower'])) return 0.2; if (kwAny(s, ['huge', 'very high', 'really high', 'super high', 'giant'])) return 1; if (kwAny(s, ['big', 'high', 'higher', 'tall', 'bigger'])) return 0.8;
+      return dflt;
+    }
     if (/tiny|little|small|low|short/.test(s)) return 0.2; if (/huge|very high|really high|giant/.test(s)) return 1; if (/big|high|tall/.test(s)) return 0.8;
     return dflt;
   }
@@ -446,6 +455,82 @@
     [/silly|goof|crazy|funny|wild|wacky|weird/, 'silly'], [/hip ?hop|rap|break|street|bboy|b-boy/, 'hiphop'],
     [/ballet|grace|elegant|swan|gentle|slow|waltz/, 'ballet'], [/salsa|latin|cha|samba|tango|rumba|mambo|merengue|bachata/, 'salsa'],
     [/twist/, 'twist'], [/chicken|bird|flap/, 'chicken'], [/shimmy|shake/, 'shimmy'], [/happy|fun|party|cheer|joy|celebrat|excit|bouncy/, 'happy']];
+  // the style words are read as WHOLE words (every form listed; kwHas also reads a 'stem*', unused: stems
+  // matched "flapper", "joystick", "cheerleader"). The regex table above matches inside words: /cha/ played "charleston" as salsa, /rap/ in
+  // "wrap", /fun/ in "funeral", /70/ in "1970". Specific named dances with no routine of their own (tango, samba, waltz,
+  // breakdance ...) are no longer folded into a near routine: they are unknown, so the planner plans them (styleKnown).
+  // ?kwbound=0 (or kwBound:false in the engine ctx / setKwBound(false)) = the old substring table.
+  const DSTYLE_KW = [[['robot', 'robotic', 'robots', 'mechanical', 'machine', 'android'], 'robot'],
+    [['disco', 'funk', 'funky', 'groove', 'groovy', 'grooving', '70s', '1970s', 'seventies', 'boogie'], 'disco'],
+    [['silly', 'goofy', 'goof', 'goofball', 'crazy', 'funny', 'wild', 'wacky', 'weird', 'wiggly', 'zany'], 'silly'],
+    [['hip hop', 'hiphop', 'hip-hop', 'hip_hop', 'rap', 'street'], 'hiphop'],
+    [['ballet', 'graceful', 'elegant', 'gentle', 'slow'], 'ballet'],
+    [['salsa', 'latin'], 'salsa'], [['twist'], 'twist'], [['chicken', 'chickens', 'bird', 'birdie', 'flap', 'flapping', 'flappy'], 'chicken'],
+    [['shimmy', 'shake', 'shaky'], 'shimmy'],
+    [['happy', 'fun', 'party', 'cheer', 'cheery', 'cheerful', 'cheering', 'joy', 'joyful', 'joyous', 'celebrat*', 'excited', 'exciting', 'excitement', 'bouncy', 'victory', 'birthday', 'fancy', 'lively', 'upbeat', 'energetic', 'cool'], 'happy']];
+  const DSTYLE_GENERIC = new Set(('a an the some any kind sort type of style styled dance dances dancing danc move moves routine step steps little bit lil ' +
+    'quick short big long small tiny nice good great real really very super cute your own my his her our for with in on to and like da ' +
+    'fast faster quickly speedy sped up mini quick music song beat').split(' '));
+  const kwWords = x => String(x || '').toLowerCase().replace(/[_-]+/g, ' ').split(/[^a-z0-9]+/).filter(Boolean);
+  function kwHas(words, kw) {   // words: the text's word list; kw: 'word', 'stem*' or 'two words'
+    const ks = kw.replace(/[_-]+/g, ' ').split(' ');
+    for (let i = 0; i + ks.length <= words.length; i++) {
+      let ok = true;
+      for (let j = 0; j < ks.length && ok; j++) { const k = ks[j]; ok = k.endsWith('*') ? words[i + j].startsWith(k.slice(0, -1)) : words[i + j] === k; }
+      if (ok) return true;
+    }
+    return false;
+  }
+  function kwAny(text, kws) { const w = kwWords(text); return kws.some(k => kwHas(w, k)); }
+  let KWBOUND = true;
+  try { if (new URLSearchParams(globalThis.location.search).get('kwbound') === '0') KWBOUND = false; } catch (e) { /* node */ }
+  function setKwBound(on) { KWBOUND = on !== false; }
+  // the routine a dance style string asks for, or null (no routine of that name)
+  function danceStyle(style) {
+    const sw = String(style || '').toLowerCase();
+    if (!sw) return null;
+    if (!KWBOUND) { for (const [re, k] of DSTYLE_WORDS) if (re.test(sw)) return k; return null; }
+    if (DSTYLE[sw.replace(/[\s_-]+/g, '')]) return sw.replace(/[\s_-]+/g, '');
+    // every content word must be read by a routine's keywords: a word that is no routine word names something else
+    // ("slow waltz", "cha cha slide", "party rock", "bhangra") -> no routine -> the planner
+    const w = kwWords(sw), cov = w.map(x => DSTYLE_GENERIC.has(x));
+    let pick = null;
+    for (const [kws, k] of DSTYLE_KW) for (const kw of kws) {
+      const ks = kw.replace(/[_-]+/g, ' ').split(' ');
+      for (let i = 0; i + ks.length <= w.length; i++) {
+        let ok = true;
+        for (let j = 0; j < ks.length && ok; j++) { const q = ks[j]; ok = q.endsWith('*') ? w[i + j].startsWith(q.slice(0, -1)) : w[i + j] === q; }
+        if (ok) { for (let j = 0; j < ks.length; j++) cov[i + j] = true; if (!pick) pick = k; }
+      }
+    }
+    return pick && cov.every(Boolean) ? pick : null;
+  }
+
+  // a move whose STYLE names something the library has no routine for ("do the bhangra", "walk like a penguin",
+  // "spin like a ballerina") is not the generic move: it goes to the planner (a specific unknown name beats the category).
+  // The manner styles the matcher's own grammar writes (march, tiptoe, circle, one_foot, front/back, curtsy ...) and the
+  // dance routines (danceStyle) are known. styleKnown(name, style) -> true | false; matcherDefer(cmds) -> the commands a
+  // fast matcher / the library should not play (then his whole words go to the planner). ?unkstyle=0 = off (the old
+  // generic fallback: an unknown dance style danced the happy routine).
+  const MANNER = new Set(['back', 'front', 'side', 'circle', 'one_foot', 'tiptoe', 'march', 'curtsy', 'play_dead', 'dead', 'deep', 'low', 'high',
+    'crazy', 'dizzy', 'excited', 'fancy', 'funky', 'funny', 'goofy', 'graceful', 'happy', 'sad', 'silly', 'spooky', 'victory', 'wiggly', 'wild',
+    'big', 'small', 'little', 'quick', 'slow', 'fast', 'normal', 'gentle']);
+  const DPATH = new Set(['circle', 'one', 'foot', 'one_foot', 'tiptoe', 'back', 'front', 'side', 'place', 'spot', 'around']);   // where / on what, not which dance
+  let UNKSTYLE = true;
+  try { if (new URLSearchParams(globalThis.location.search).get('unkstyle') === '0') UNKSTYLE = false; } catch (e) { /* node */ }
+  function setUnkStyle(on) { UNKSTYLE = on !== false; }
+  function styleKnown(name, style) {
+    if (!UNKSTYLE) return true;
+    const sw = String(style == null ? '' : style).trim().toLowerCase();
+    if (!sw) return true;
+    const n = String(name || '').toLowerCase().replace(/[\s-]+/g, '_'), m = MOVE_ALIAS[n], base = Array.isArray(m) ? m[0] : (m || n);
+    if (base === 'dance') return !!danceStyle(sw) || kwWords(sw).every(w => DPATH.has(w) || DSTYLE_GENERIC.has(w));   // a sad / spooky dance is no happy one
+    return kwWords(sw).every(w => MANNER.has(w) || DSTYLE_GENERIC.has(w));
+  }
+  function matcherDefer(cmds) {
+    if (!UNKSTYLE || !Array.isArray(cmds)) return [];
+    return cmds.filter(c => c && c.action === 'move' && c.style != null && c.style !== '' && !styleKnown(c.name, c.style));
+  }
 
   // ------------------------------------------------------------------ the engine
   const MAX_SLOTS = 16;   // objects engine: prop0 .. prop15 (anim/schema.py)
@@ -1081,7 +1166,7 @@
     // dance: a style = a weighted bag of composable steps on a beat grid; varied (no immediate repeats), cross-faded
     B.dance = function (P, a) {
       const sp = speedOf(a.speed), sw = String(a.style || '').toLowerCase();
-      let style = null; for (const [re, k] of DSTYLE_WORDS) if (re.test(sw)) { style = k; break; }
+      let style = danceStyle(sw);   // whole words (?kwbound=0 = the old substring table)
       const unknownStyle = !!sw && !style; if (!style) style = sw ? 'happy' : ['happy', 'disco', 'silly', 'hiphop', 'salsa'][Math.floor(rnd() * 5) % 5];
       const S0 = DSTYLE[style], bpm = S0.bpm * sp, beat = 60 / bpm, k = S0.k || 1;
       const dur = clamp(num(a.duration_ms, 7000) / 1000, 2.5, 30);
@@ -3527,6 +3612,32 @@
         holdL: !!heldBy('l'), holdR: !!heldBy('r')};
     }
     function wholeBody() { const P = E.move; return !!(P && !P.silent && P.whole !== false) || E.posture === 'lying' || !!(P && P.legs); }
+    // which paws the playing move's own channels drive from now to its end (its extras set the hand positions:
+    // a dance, a jump's arms) -> {l, r, until}; a move queued after it counts as both (motion.js defers a pose / arm gesture
+    // of the same request until they are done)
+    const PAWS_FREE = {turn: {}, turn_away: {}, walk: {}, step: {}, scoot: {}, stand: {}, sway: {}, stop: {}, turn_back: {head: true}, shake_off: {head: true}};
+    const moveBase = n => { const k = String(n || '').toLowerCase().replace(/[\s-]+/g, '_'), a = MOVE_ALIAS[k]; return Array.isArray(a) ? a[0] : (a || k); };
+    function movePaws(name) { const f = PAWS_FREE[moveBase(name)]; return f ? {l: false, r: false, head: !!f.head} : {l: true, r: true, head: true}; }   // what a move about to start will drive
+    function armsDriven() {
+      const P = E.move, out = {l: false, r: false, head: false};
+      // queued / not started yet (a job starts its move on the next frame): by its name (PAWS_FREE: the builders that write no
+      // paw / head channels — tests/moves_test.cjs checks this table against the started moves)
+      const ahead = [].concat(E.queue ? [E.queue] : [], !P ? (E.jobs || []).filter(j => j && j.kind === 'move') : []);
+      for (const j of ahead) { const nm = moveBase(j.name || (j.cmd && j.cmd.name) || (j.args && j.args.name)); const f = PAWS_FREE[nm]; if (!f) { out.l = out.r = out.head = true; } else if (f.head) out.head = true; }
+      if (!P || P.silent) return out;
+      if (P.dwell === Infinity || P.holdEnd) return out;   // a move that holds its pose until told: no end to wait for (as before)
+      if (P.whole !== false && (P.headW ?? 0.75) >= 0.4) out.head = true;   // the move's head layer carries the head (a nod under a jump is lost)
+      const tt0 = t() - P.t0, te = Math.max(tt0, P.dur && Number.isFinite(P.dur) ? P.dur : P.te());
+      for (let i = 0; i <= 8 && !(out.l && out.r); i++) {
+        const tt = tt0 + (te - tt0) * i / 8;
+        for (const x of P.x) {
+          if (tt < x.t0 - 1e-6 || tt > x.t1) continue;
+          let v = null; try { v = x.fn(Math.min(tt, x.t1 === Infinity ? tt : x.t1)); } catch (e) { v = null; }
+          for (const k in (v && v.set) || {}) { const m = /^hand_([lr])_[xyz]$/.exec(k); if (m) out[m[1]] = true; }
+        }
+      }
+      return out;
+    }
 
     // ================================================================ the muse (a character with legs): gait, furniture,
     // worn items, the laptop, an activity loop, and a small planner over the world state (contract §0)
@@ -5406,7 +5517,150 @@
       jobs: () => E.jobs.map(j => ({id: j.id, name: j.name, started: !!j.started, stopped: !!j.stopped})),
       busy: () => !!(E.move || E.chain || E.jobs.length)};
     function affectCam(x) { E.affCamT = clamp(+x || 0, 0, 1); }   // affect
-    return {setConfig, command, apply, base, post, release, freeze, stopAll, state: stateOut, busy, wholeBody, anchor, kit, setView, affectCam,
+    // ---------------------------------------------------------------- camera director (?camdir=0 / camDir(false) = off)
+    // The LAST camera stage of a frame (motion.js calls it after every layer wrote cam_zoom / cam_x / cam_y): whatever framing
+    // the layers chose (home, follow, station, show, a planned move's zoom) is kept while the character's head, its working /
+    // raised paws, a held thing and the work point (camWork: the TV it presents, ...) stay inside the frame with a margin; when
+    // one would leave it (or will within ~0.35 s at its current speed) the frame pans / zooms out just enough (the renderer's
+    // own camera model, rt_engine.camera_for, from body.render_camera), and back to the layers' framing once it fits again.
+    // The result goes through one critically-damped follow (no cut: a station / show view switching while fully blended
+    // in used to jump in one frame). Numbers only (a few projections per frame), nothing per pixel.
+    let CD_ON = true; try { CD_ON = new URLSearchParams(globalThis.location.search).get('camdir') !== '0'; } catch (e) { CD_ON = true; }
+    const CD = {hz: 0.8, urgent: 1.7, vzMax: 1.1, tau: 0.35, trig: 0.9, keep: 0.8, look: 0.4, hold: 1.2, relax: 0.8};   // (tuned on the camframe sequence: jerk p99 -60 %, every head in frame)
+    try { const q = new URLSearchParams(globalThis.location.search); for (const k of Object.keys(CD)) if (q.get('cd_' + k) != null && Number.isFinite(+q.get('cd_' + k))) CD[k] = +q.get('cd_' + k); } catch (e) { /* defaults */ }   // (tuning: ?cd_hz=…)
+    function camModel() {
+      if (E.camM !== undefined) return E.camM;
+      const rc = E.body && E.body.raw && E.body.raw.render_camera, cam = rc && rc.camera;
+      if (!cam || !v3(cam.pos) || !v3(cam.target) || !(+cam.fov > 0)) return (E.camM = null);
+      const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], dt3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const nrm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+      const basis = (p, q) => { const w = nrm(sub(q, p)), u = nrm([-w[2], 0, w[0]]), v = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]; return [u, v, w]; };
+      const pos = cam.pos.map(Number), tg0 = cam.target.map(Number), [U0, V0, W0] = basis(pos, tg0), FL0 = 1 / Math.tan(cam.fov * Math.PI / 360);
+      const vis = 2 * Math.hypot(...sub(tg0, pos)) * Math.tan(cam.fov * Math.PI / 360), HR = 0.8 * vis;   // rt_engine.load_body's fallback body
+      const gy = Number.isFinite(+rc.ground_y) ? +rc.ground_y : tg0[1] - 0.45 * vis, CC = [0, gy + 0.45 * HR, 0];
+      const KW = Math.max(1, 2.2 * HR / (2 * dt3(sub(CC, pos), W0) / FL0)), PANFL = FL0 / (KW * 1.6), CIN = +cam.cam_in || 2, ASP = +rc.aspect || 16 / 9;
+      const aim1 = [CC[0], gy + 0.62 * HR, CC[2]], Hs = +E.body.H || 1;
+      const kzOf = z => z >= 0 ? Math.pow(KW, z) : Math.pow(CIN, z), fOf = (z, kz) => z > 0 ? (1 - 1 / kz) / Math.max(1 - 1 / KW, 1e-6) : 0;
+      const baseOf = z => { const kz = kzOf(z), f = fOf(z, kz); return [0, 1, 2].map(i => tg0[i] + (aim1[i] - tg0[i]) * f); };
+      // (zoom, cam_x, cam_y) -> the view: aim tangents (ax, ay) in the rest basis, half extents (hx, hy)
+      const view = (z, cx, cy) => {
+        z = clamp(z, -1, 1); const kz = kzOf(z), fl = FL0 / kz, b = baseOf(z), tg = [b[0] + HR * cx, b[1] + HR * cy, b[2]], d = sub(tg, pos);
+        let ax = dt3(d, U0) / dt3(d, W0), ay = dt3(d, V0) / dt3(d, W0); const hy = 1 / fl, hx = ASP / fl, py = 0.97 / PANFL, px = 0.97 * ASP / PANFL;
+        ax = clamp(ax, -(px - hx * 1.08), px - hx * 1.08); ay = clamp(ay, -(py - hy * 1.08), py - hy * 1.08);
+        return {ax, ay, hx, hy, fl};
+      };
+      const tan = Pw => { const d = sub([Pw[0] * Hs, Pw[1] * Hs, Pw[2] * Hs], pos), w = dt3(d, W0); return w > 0.05 ? [dt3(d, U0) / w, dt3(d, V0) / w] : null; };
+      // the hot path (no allocation): grow box B = [x0, x1, y0, y1] by the point (x, y, z) (H units) with radius r
+      const grow = (Bx, x, y, z, r) => {
+        const dx = x * Hs - pos[0], dy = y * Hs - pos[1], dz = z * Hs - pos[2], w = dx * W0[0] + dy * W0[1] + dz * W0[2];
+        if (!(w > 0.05)) return;
+        const tx = (dx * U0[0] + dy * U0[1] + dz * U0[2]) / w, ty = (dx * V0[0] + dy * V0[1] + dz * V0[2]) / w, rr = r * Hs / w;
+        if (tx - rr < Bx[0]) Bx[0] = tx - rr; if (tx + rr > Bx[1]) Bx[1] = tx + rr; if (ty - rr < Bx[2]) Bx[2] = ty - rr; if (ty + rr > Bx[3]) Bx[3] = ty + rr;
+      };
+      // the inverse: the zoom whose half height is hy, and the cam_x / cam_y that aim at tangents (ax, ay)
+      const zoomFor = hy => { const kz = FL0 * hy; return kz >= 1 ? Math.log(kz) / Math.log(KW) : Math.log(kz) / Math.log(CIN); };
+      const panFor = (z, ax, ay) => {
+        const b = baseOf(z), r = [W0[0] + ax * U0[0] + ay * V0[0], W0[1] + ax * U0[1] + ay * V0[1], W0[2] + ax * U0[2] + ay * V0[2]];
+        const s = Math.abs(r[2]) > 1e-6 ? (b[2] - pos[2]) / r[2] : 1, P = [pos[0] + s * r[0], pos[1] + s * r[1]];
+        return [(P[0] - b[0]) / HR, (P[1] - b[1]) / HR];
+      };
+      const lkOf = z => z >= 0 ? z * Math.log(KW) : z * Math.log(CIN), zOfLk = lk => lk >= 0 ? lk / Math.log(KW) : lk / Math.log(CIN);   // zoom <-> log focal ratio
+      return (E.camM = {view, tan, grow, zoomFor, panFor, ASP, lkOf, zOfLk});
+    }
+    function camPoints(o) {   // the world points that must stay in the frame (H units), each with a radius
+      const B = E.body, pts = [], hd = toWorld(B.head || [0, 1, 0]), rr = B.raw && Array.isArray(B.raw.head_radii_scene) ? Math.max(...B.raw.head_radii_scene.map(Number)) / (+B.raw.H || 1) : 0.2;
+      pts.push([hd, clamp(1.25 * (rr || 0.2), 0.06, 0.4)]);
+      const chestY = 0.5 * (hd[1] + toWorld(B.C)[1]), station = !!E.view;
+      for (const s of ['l', 'r']) {
+        if (!E.reach[s] || !E.reach[s].fwd) continue;
+        const h = [+o['hand_' + s + '_x'] || 0, +o['hand_' + s + '_y'] || 0, +o['hand_' + s + '_z'] || 0], pw = fwdW(s, h);
+        if (!pw.every(Number.isFinite)) continue;
+        const work = (E.paw[s] && E.paw[s].ctrl > 0.05) || !!heldBy(s);
+        if (work || station || pw[1] > chestY) pts.push([pw, 0.05]);
+      }
+      for (const q of E.P) if (q.held && !q.worn) { const c = q.wpos || q.pos; if (c && c.every(Number.isFinite)) pts.push([c, Math.min(0.25, q.size || 0.05)]); }
+      if (/\bTV\b/.test(String(E.teachDoing || ''))) { const pl = E.props && Array.isArray(E.props.places) ? E.props.places.find(p => p && p.id === 'tv') : null; if (pl && v3(pl.center)) pts.push([v3(pl.center), 0.12]); }   // the screen it presents
+      if (E.camWork && t() < E.camWork.until && v3(E.camWork.P)) pts.push([E.camWork.P, +E.camWork.r || 0.1]);
+      return pts;
+    }
+    function camDirect(o, dt, prime) {
+      if (!CD_ON || !(dt > 0)) return null;
+      const Mdl = camModel(); if (!Mdl) return null;
+      const S = E.cd || (E.cd = {z: Mdl.lkOf(+o.cam_zoom || 0), x: +o.cam_x || 0, y: +o.cam_y || 0, vz: 0, vx: 0, vy: 0, corr: null, until: 0, n: 0, tg: null});
+      const uz = +o.cam_zoom || 0, ux = +o.cam_x || 0, uy = +o.cam_y || 0;
+      // the points, each pushed ahead along its own velocity (look-ahead: a jump / flip / walk widens before it leaves the frame)
+      const pts = camPoints(o), np = pts.length, kv = 1 - Math.exp(-dt / 0.15), Bx = S.box || (S.box = [0, 0, 0, 0]), dts = dt;
+      if (!S.pv || S.pv.length !== 6 * np) { S.pv = new Float64Array(6 * np); S.pvOk = false; }   // per point: last position, smoothed velocity
+      Bx[0] = Infinity; Bx[1] = -Infinity; Bx[2] = Infinity; Bx[3] = -Infinity;
+      const L = CD.look, pv = S.pv;
+      for (let i = 0; i < np; i++) {
+        const P = pts[i][0], r = pts[i][1], j = 6 * i;
+        if (S.pvOk) for (let a = 0; a < 3; a++) { const v = (P[a] - pv[j + a]) / dts; pv[j + 3 + a] += ((v < -4 ? -4 : v > 4 ? 4 : v) - pv[j + 3 + a]) * kv; }   // smoothed: a chalk stroke's jitter does not shake the frame
+        else pv[j + 3] = pv[j + 4] = pv[j + 5] = 0;
+        pv[j] = P[0]; pv[j + 1] = P[1]; pv[j + 2] = P[2];
+        Mdl.grow(Bx, P[0], P[1], P[2], r);
+        Mdl.grow(Bx, P[0] + pv[j + 3] * L, P[1] + pv[j + 4] * L, P[2] + pv[j + 5] * L, r);
+      }
+      S.pvOk = true;
+      const x0 = Bx[0], x1 = Bx[1], y0 = Bx[2], y1 = Bx[3];
+      let tz = uz, tx = ux, ty = uy, urgent = false;
+      { const Pm = E.camPrime; if (Pm && (t() > Pm.until || (E.move && E.move !== Pm.move))) E.camPrime = null; }
+      const pz = Math.max(E.camPrime ? E.camPrime.z : -1, Number.isFinite(prime) ? prime : -1);
+      if (pz > tz && pz >= 0) tz = pz;   // anticipation: at least the coming move's own zoom, before it starts
+      if (x0 < x1 && y0 < y1) {
+        const V = Mdl.view(tz, ux, uy);
+        const fits = mg => x0 >= V.ax - V.hx * mg && x1 <= V.ax + V.hx * mg && y0 >= V.ay - V.hy * mg && y1 <= V.ay + V.hy * mg;
+        const now = t();
+        if (!fits(CD.trig) || (S.corr && (now < S.until || !fits(CD.relax)))) {
+          if (!fits(CD.trig)) { S.until = now + CD.hold; urgent = !fits(1.0); }
+          // just enough: the layers' zoom unless the box needs more, then the smallest pan that holds the box at the keep margin
+          let z = tz;
+          for (let it = 0; it < 4; it++) {
+            const W = Mdl.view(z, ux, uy), need = Math.max((y1 - y0) / 2, (x1 - x0) / 2 / Mdl.ASP) / CD.keep;
+            if (need > W.hy) z = clamp(Math.max(z, Mdl.zoomFor(need)), -1, 1);
+            const W2 = Mdl.view(z, ux, uy), hx = W2.hx * CD.keep, hy = W2.hy * CD.keep;
+            const ax = x1 - x0 > 2 * hx ? 0.5 * (x0 + x1) : clamp(W2.ax, x1 - hx, x0 + hx), ay = y1 - y0 > 2 * hy ? 0.5 * (y0 + y1) : clamp(W2.ay, y1 - hy, y0 + hy);
+            const pn = Mdl.panFor(z, ax, ay), W3 = Mdl.view(z, pn[0], pn[1]);
+            tz = z; tx = pn[0]; ty = pn[1];
+            if (x0 >= W3.ax - W3.hx * CD.trig && x1 <= W3.ax + W3.hx * CD.trig && y0 >= W3.ay - W3.hy * CD.trig && y1 <= W3.ay + W3.hy * CD.trig) break;
+            z = clamp(z + 0.12, -1, 1);   // the panorama's edge held the pan back: widen a little more
+          }
+          S.corr = {z: tz, x: tx, y: ty}; S.n++;
+        } else S.corr = null;
+      }
+      // the target through a short low-pass, then one critically-damped follow for the whole camera (eases every switch with
+      // a continuous acceleration; settles exactly on the layers' framing)
+      tz = Mdl.lkOf(tz);   // the follow runs on the log focal ratio: the same zoom speed on every character's zoom range
+      if (!S.tg) S.tg = [tz, tx, ty];
+      { const kt = 1 - Math.exp(-dt / CD.tau); S.tg[0] += (tz - S.tg[0]) * kt; S.tg[1] += (tx - S.tg[1]) * kt; S.tg[2] += (ty - S.tg[2]) * kt;
+        if (Math.abs(S.tg[0] - tz) + Math.abs(S.tg[1] - tx) + Math.abs(S.tg[2] - ty) < 2e-5) S.tg = [tz, tx, ty]; else { tz = S.tg[0]; tx = S.tg[1]; ty = S.tg[2]; } }
+      const w = 2 * Math.PI * CD.hz * (urgent ? CD.urgent : 1), n = Math.max(1, Math.ceil(dt / 0.008)), h = dt / n;
+      for (let i = 0; i < n; i++) {
+        S.vz += (w * w * (tz - S.z) - 2 * w * S.vz) * h; S.vz = clamp(S.vz, -CD.vzMax, CD.vzMax); S.z += S.vz * h;   // (log focal / s: never a jump-zoom)
+        S.vx += (w * w * (tx - S.x) - 2 * w * S.vx) * h; S.x += S.vx * h;
+        S.vy += (w * w * (ty - S.y) - 2 * w * S.vy) * h; S.y += S.vy * h;
+      }
+      if (Math.abs(S.z - tz) + Math.abs(S.x - tx) + Math.abs(S.y - ty) < 2e-5 && Math.abs(S.vz) + Math.abs(S.vx) + Math.abs(S.vy) < 2e-4) { S.z = tz; S.x = tx; S.y = ty; S.vz = S.vx = S.vy = 0; }
+      o.cam_zoom = clamp(Mdl.zOfLk(S.z), -1, 1); o.cam_x = S.x; o.cam_y = S.y;
+      return S.corr;
+    }
+    // anticipation: a commanded whole-body move that is about to start (held by the page's start gate until its announcing
+    // voice, or a planned move whose poses are still streaming) widens the frame BEFORE it starts, from the move's own
+    // extent (the engine's zoom for that move family; a planned move's parsed keyframe extent), instead of popping wide
+    // mid-move. Cleared when the move starts (its own framing + the look-ahead take over) or after `s` seconds.
+    const PRIME = [[/flip|cartwheel/, 0.85], [/roll/, 0.7], [/jump|hop/, 0.6], [/walk|step|scoot|come_back|go_to/, 0.35], [/./, 0.3]];
+    function camPrime(cmd, s) {
+      if (!CD_ON) return null;
+      let z = null;
+      if (typeof cmd === 'number') z = cmd;
+      else if (cmd && cmd.action === 'move') { const nm = String(cmd.name || ''); for (const [re, v] of PRIME) if (re.test(nm)) { z = v; break; } }
+      if (z === null) return null;
+      E.camPrime = {z: clamp(+z, 0, 1), until: t() + (+s || 4), move: E.move || null};
+      return E.camPrime.z;
+    }
+    function camWork(P, s, r) { E.camWork = P && v3(P) ? {P: v3(P), until: t() + (+s || 1), r: +r || 0.1} : null; }
+    function setCamDir(on) { CD_ON = !!on; if (!CD_ON) E.cd = null; return CD_ON; }
+    return {setConfig, command, apply, base, post, release, freeze, stopAll, state: stateOut, busy, wholeBody, armsDriven, movePaws, anchor, kit, setView, affectCam, camDirect, camWork, camPrime, setCamDir,
       get view() { return E.view; },
       kfHeld, kfEvent, things, postKf,   // objects engine (docs/OBJECTS.md §5)
       _obj: {supportAt, P: p => P(p), boxHit, restPose, worldOf: p => worldOf(p), pawSurfGap, touchSpot, touchTarget},   // (contact queries)   // (tests: physics queries)
@@ -5415,5 +5669,6 @@
       hasProps: () => E.P.length > 0, moveNames: MOVE_NAMES, verbs: OBJECT_VERBS, reach: s => E.reach[s], body: () => E.body};
   }
 
-  return {createEngine, ReachMap, bodyModel, Track, quintic, cruise, rotm, wrapH, MOVE_NAMES, MOVE_ALIAS, DSTYLE, DSTEP, mj};
+  return {createEngine, ReachMap, bodyModel, Track, quintic, cruise, rotm, wrapH, MOVE_NAMES, MOVE_ALIAS, DSTYLE, DSTEP, mj,
+    danceStyle, styleKnown, matcherDefer, setKwBound, setUnkStyle, kwAny};   // moves
 });

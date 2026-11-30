@@ -174,6 +174,7 @@ function routeProbe() {
     if (!hits.length || (Mx.understood && !Mx.understood(String(desc || '')))) return null;
     cs = hits.map(h => h.cmd);
     if (!act && cs.some(c => !/^(gesture|pose|expression|look|release)$/.test(c.action || ''))) return null;
+    if (act && Moves.matcherDefer && Moves.matcherDefer(cs).length) return null;   // page.html libDefer
     if (!cs.length) return null;
     let ran = 0, reason = ''; const did = [];
     for (const c of cs) { const r = run(c, 'library'); if (r && (r === true || r.ok !== false)) { ran++; if (r.did) did.push(r.did); } else reason = (r && r.reason) || reason; }

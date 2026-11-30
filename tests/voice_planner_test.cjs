@@ -492,7 +492,7 @@ function pageTests() {
     const D = {mode, cmds: [], perf: {call: (d, i) => { env.perf.push(d); return {ok: true, status: 'preparing', id: 'p9'}; }, onKf: j => env.perf.push(['kf', j.id]),
       stop: () => { env.stops++; }, engineCall: (info, run) => { env.eng++; return {deferred: false, result: run()}; }}, intentRes: null, alog: null, lastCmdRes: null};
     const S = {cfg, direct: true};
-    const f = new Function('Q', 'S', 'D', 'env', ttcSrc + fnSrc('plannerReq') + fnSrc('plannerOn') + `
+    const f = new Function('Q', 'S', 'D', 'env', ttcSrc + fnSrc('plannerReq') + fnSrc('plannerOn') + (page.includes('function libDefer(') ? fnSrc('libDefer') + fnSrc('wordsDefer') : '') /* moves */ + `
       const intentAct = () => false;
       function runCommand(cmd, source, info) { env.ran.push({cmd, source}); return {ok: true, id: 5, did: 'ok'}; }
       const sendCtl = m => env.ctl.push(m), echoOfAvatar = () => false, speechToolResult = r => r, REL_ALIAS = {};

@@ -27,7 +27,7 @@ function makeChar(name, seed = 4286) {
   const ev = [];
   // idle2 off — the checks compare a job run with its same-seed no-job run; with idle2 on an idle never starts
   // over a keyframe job, so the two runs' idle streams would part (tests/idle_away_test.cjs covers that guard)
-  const m = M.createMotion({seed, character: name, idle2: false, onAction: e => ev.push(e)});
+  const m = M.createMotion({seed, character: name, idle2: false, config: {blinkShape: [0.075, 0.035, 0.16], idleVary: false} /* face M7 off: the recordings predate it */, onAction: e => ev.push(e)});
   if (name === 'muse') m.setProps(JSON.parse(JSON.stringify(PROPS)), JSON.parse(JSON.stringify(BODY)), 'muse');
   else m.setProps(null, null, name);
   let t = 0;

@@ -173,6 +173,17 @@
     boredAfter: 9,          // seconds of no interaction before boredom starts building
     priorWeight: 1.0,
     priorHead: 0.75,        // the prior's head angles are scaled by this on top of attention (speaking yaw SD ≈ 6–7°)
+    // the prior samples brows / squint / eye_wide / gaze per frame from its MDN (it learned MediaPipe tracker
+    // noise as motion: real sessions' brow increments are white, lag-1 autocorrelation 0.04, 9 % of frames step > 0.05). Its
+    // brow / squint / eye_wide pass a critically damped 2-pole filter at priorFaceHz (~80 ms group delay on the PRIOR's share only —
+    // his-face mirroring, feelings and reflexes are not filtered); its gaze holds a fixation and low-passes at priorGazeHz, a jump
+    // > priorGazeJump (gaze units of the prior's own output) passes at once as a saccade. 0 = off (?pfs=0 / ?pfs=<hz>).
+    priorFaceHz: 4, priorGazeHz: 2, priorGazeJump: 0.08,
+    // blink time course [close, hold, open] s — the old 75 / 35 / 160 ms closed the lids > 50 % for ~167 ms on
+    // real-session replays (human median 200 [167, 233] ms, docs/MOTION_STATS.md); and breathing varies cycle to cycle (period
+    // x U(0.87, 1.15), depth x U(0.8, 1.2), a deeper breath every 5-8 cycles) instead of one fixed sine. idleVary false / ?blink2=0 = old.
+    blinkShape: [0.075, 0.045, 0.21], idleVary: true,
+    thinkCalm: true,        // a thinking pose's knit yields to a smile / Muse's own speech (see applyGestures)
     legacyArms: false,      // also fill arm_l/wave_l/... from the hand targets for an old renderer
     handFollowHz: 5.5,
     xpLag: 0.25,            // with perception's expression tracker (face.xp): pure delay … (his face → ours ≈ 0.4–0.6 s)
@@ -272,6 +283,9 @@
       if (oc.gazeSplit === undefined && q.get('gazesplit') === '0') cfg.gazeSplit = false;
       if (oc.eyeShare === undefined && num('eyeshare') !== null) cfg.eyeShare = clamp(num('eyeshare'), 0, 1);
       if (oc.eyeMax === undefined && num('eyemax') !== null) cfg.eyeMax = clamp(num('eyemax'), 0, 30) * Math.PI / 180;
+      if (oc.idleVary === undefined && q.get('blink2') === '0') { cfg.idleVary = false; cfg.blinkShape = [0.075, 0.035, 0.16]; }   // face M7
+      if (oc.thinkCalm === undefined && q.get('thinkcalm') === '0') cfg.thinkCalm = false;   // face
+      if (oc.priorFaceHz === undefined && num('pfs') !== null) { cfg.priorFaceHz = clamp(num('pfs'), 0, 30); if (!cfg.priorFaceHz) cfg.priorGazeHz = 0; }   // face M2
     } catch (e) {}
     // preset: createMotion({preset}) or the page URL's ?mset= (so page.html needs no change); unknown → default
     let presetName = opts.preset;
@@ -291,6 +305,7 @@
     cfg.mirrorGain = Object.assign({}, DEFAULTS.mirrorGain, (opts.config || {}).mirrorGain || {});
     const rnd = mulberry32((opts.seed ?? (Date.now() ^ 0x5bd1e995)) >>> 0);
     const U = (a = 0, b = 1) => a + (b - a) * rnd();
+    const rndB = mulberry32(((opts.seed ?? 7) ^ 0x2b7e1516) >>> 0), UB = (a = 0, b = 1) => a + (b - a) * rndB();   // breath's own draws (the other random sequences stay as they were)
     let spare = null;
     const N = () => {
       if (spare !== null) { const s = spare; spare = null; return s; }
@@ -723,20 +738,30 @@
         b.next -= dt * (priorBlinks() ? 0 : 1);   // a prior that blinks owns the spontaneous blink clock
         if (b.next <= 0 && S.t >= b.refr) { forceBlink(chance(0.12) ? U(0.6, 0.85) : 1, true); }
         S.rxBlink = 0;
-        return 0;
+        return blinkTail();
       }
-      const u = S.t - b.t0, close = 0.075, hold = 0.035, open = 0.16;
+      // the blink's STATE (its end, the refractory, the next interval's draw) keeps the old 75 / 35 / 160 ms clock so
+      // every random stream downstream stays as it was; only its SHAPE uses cfg.blinkShape (a longer opening runs on as a tail)
+      const u = S.t - b.t0, BS = cfg.blinkShape || [0.075, 0.035, 0.16], close = 0.075, hold = 0.035, open = 0.16;
+      const shape = (x, A) => x < A[0] ? mj(x / A[0]) : x < A[0] + A[1] ? 1 : x < A[0] + A[1] + A[2] ? 1 - mj((x - A[0] - A[1]) / A[2]) : 0;
       let v;
-      if (u < close) v = mj(u / close);
-      else if (u < close + hold) v = 1;
-      else if (u < close + hold + open) v = 1 - mj((u - close - hold) / open);
+      if (u < close + hold + open) v = shape(u, BS);
       else {
         v = 0; b.phase = 0; b.refr = S.t + 0.3;
+        if (BS[0] + BS[1] + BS[2] > u) S.blinkTail = {t0: b.t0, amp: b.amp, rx: b.rx};
         if (b.dbl) { b.dbl = false; b.phase = 1; b.t0 = S.t + 0.06; b.amp = U(0.7, 1); }
         else b.next = clamp(logn(ibi, 0.55), 0.5, 11);
       }
       S.rxBlink = b.rx ? v * b.amp : 0;
-      return v * b.amp;
+      return Math.max(v * b.amp, blinkTail());
+    }
+    function blinkTail() {   // the rest of a longer blink shape after its state ended
+      const T = S.blinkTail; if (!T) return 0;
+      const BS = cfg.blinkShape, x = S.t - T.t0, L = BS[0] + BS[1] + BS[2];
+      if (x >= L) { S.blinkTail = null; return 0; }
+      const v = x < BS[0] + BS[1] ? 1 : 1 - mj((x - BS[0] - BS[1]) / BS[2]);
+      if (T.rx) S.rxBlink = Math.max(S.rxBlink || 0, v * T.amp);
+      return v * T.amp;
     }
 
     // ---------------------------------------------------------------- gaze target selection
@@ -1613,6 +1638,8 @@
         if (/^gaze_/.test(p) && S.cmdLook) return 'commanded look';
       }
       for (const J of S.kf) if (!J.term && J.phase === 'playing') return 'a planned move is playing';
+      // a library / whole-body move already running = the wait is over; a thinking pose shown now only appears after it lands (seen: 11.5 s)
+      if (cfg.thinkCalm && engineOn && engine && ((engine.kit && engine.kit.busy && engine.kit.busy()) || (engine.wholeBody && engine.wholeBody()))) return 'a move is playing';
       for (const G of S.gestures) if (!G.rel && G.src !== 'think' && priorityOf(G) >= PRI.think && G.t0 <= S.t + 0.5 && G.params && G.params.some(q => params.includes(q))) return G.src + ' gesture on the same parts';
       return null;
     }
@@ -1760,6 +1787,14 @@
         keep.push(G);
         const w = weightOf(G), wa = G.addAttack != null ? weightOf(G, G.addAttack) : w; if (w <= 0 && wa <= 0) continue;
         const r = G.fn(u, G.g), ki = Number.isFinite(+G.g.intensity) && G.g.intensity !== undefined ? clamp(+G.g.intensity, 0.2, 1.5) : 1;
+        // a thinking pose's knit brows (+ the down-away gaze) read as worried / sad in a real session (11.5 s
+        // 'worried' while both people laughed, 8 s 'sad' while Muse drew and talked cheerfully). The knit is evidence of
+        // concentration only while nothing contradicts it: a smile already on the face (his mirrored smile / Muse's own warmth)
+        // or Muse talking takes it away (thinkCalm false / ?thinkcalm=0 = off)
+        if (G.src === 'think' && cfg.thinkCalm && r.add && r.add.brow_knit > 0) {
+          const pos = clamp((o.smile - 0.18) / 0.15, 0, 1), k = (1 - 0.8 * pos) * (S.av && S.av.speaking ? 0.35 : 1);
+          if (k < 1) { r.add = Object.assign({}, r.add, {brow_knit: r.add.brow_knit * k}); if (r.add.gaze_y < 0) r.add.gaze_y *= 0.6 + 0.4 * k; }
+        }
         const th = G.src === 'think' ? {} : null;   // what the thinking layer adds this frame (a job's rest excludes it)
         if (th) { for (const k in (r.set || {})) if (k in o) th[k] = o[k]; for (const k in (r.add || {})) if (k in o && !(k in th)) th[k] = o[k]; }
         if (r.set) for (const k in r.set) if (k in o) o[k] = lerp(o[k], r.set[k], w * Math.min(1, ki));
@@ -2057,7 +2092,8 @@
       const f = FEEL_BODY.get(EXPR[name]); if (!f) return;
       if (S.kf.length && kfBusy().any) return;                          // a planned move is playing: the face only
       if (engineOn && engine.wholeBody && engine.wholeBody()) return;   // mid whole-body move: the face only
-      if (S.gestures.some(o => !o.rel && !o.isExpr && o.src === 'cmd' && !(o.g && o.g.feel))) return;   // a gesture he asked for is playing ("scratch your head and look confused"): the face only
+      if (S.gestures.some(o => !o.rel && !o.isExpr && o.src === 'cmd' && !(o.g && o.g.feel))) return;   // a gesture he asked for is playing
+      if (seqOn() && ['hand_l_x', 'hand_l_y', 'hand_r_x', 'hand_r_y'].some(p => heldBy(p))) return;   // a pose he asked for holds the paws ("cross your arms and look angry"): the face only ("scratch your head and look confused"): the face only
       const lite = EXPR[name] === EXPR.worried || EXPR[name] === EXPR.sleepy;
       const G = startGesture(f === 'feel_laugh' ? 'laugh' : f, {src: 'cmd', via: src, feel: true, k: clamp((+intensity || 1) * (lite ? 0.7 : 1.1), 0.3, 1.3)});
       if (G) ownOverHolds(G.params);
@@ -2181,7 +2217,19 @@
     function command(cmd, o2) {
       if (!cmd || typeof cmd !== 'object') return {ok: false, reason: 'not a command'};
       const src = SRC[(o2 && o2.src) || cmd.src || cmd.source] || (o2 && o2.src) || 'tool';
-      if (cmd.action === 'keyframes') return kfCommand(cmd, src);   // planner contract §3: a streamed keyframe job
+      if (cmd.action === 'keyframes') return kfCommand(cmd, src);   // a streamed keyframe job
+      if (cmd.action === 'move' && /^(stop|freeze)$/i.test(String(cmd.name || ''))) { S.deferred = []; S.deferredMoves = []; S.batch = []; }   // moves
+      if (cmd.action === 'move' && seqOn() && engineOn && engine.movePaws && !/^(stop|freeze)$/i.test(String(cmd.name || ''))) {   // moves
+        const after = batchAfter(engine.movePaws(cmd.name));
+        if (after > S.t) {
+          const id = ++S.cmdN;
+          S.deferredMoves.push({cmd, src, id, at: after});
+          S.log.push({t: +S.t.toFixed(2), deferred: cmd.name, why: 'an earlier part of the same request uses its paws'});
+          const did = `right after the part before it: ${String(cmd.name || 'the move').replace(/_/g, ' ')}`;
+          emit({kind: 'move', name: cmd.name, id, src, phase: 'queued', args: cmd, did});
+          return {ok: true, id, did, queued: true};
+        }
+      }
       if (cmd.action === 'move' || cmd.action === 'object') {
         const r = engineCommand(cmd, src);
         if (r && r.ok) thinkEnd('a commanded ' + cmd.action, 0.3);
@@ -2191,8 +2239,37 @@
       }
       S.swapNote = '';
       const id = ++S.cmdN;
+      if (cmd.action === 'release' || cmd.action === 'stop' || (cmd.action === 'hold' && (cmd.parts === undefined || cmd.parts === 'all'))) { S.deferred = []; S.deferredMoves = []; S.batch = []; }   // moves
+      // a pose / arm gesture whose paws the playing whole-body move drives itself (a dance's arms, a jump's) waits
+      // for that move (and the moves queued after it) to end, then plays — "do a little dance and cover your eyes" covered the
+      // eyes under the dance's own arms: never seen, said done. createMotion({seqParts: false}) / ?seqparts=0 / cfg.seqParts false = off
+      // ... and one part of the same request (commands within BATCH_S of each other: one utterance's matcher hits) that needs
+      // the paws / head an earlier part is still showing waits for it ("nod then shake your head": the shake replaced the nod at
+      // once; "cover your eyes and cross your arms": the eyes were never covered)
+      if (seqOn() && (cmd.action === 'pose' || cmd.action === 'gesture')) {
+        const need = armsOf(cmd), after = batchAfter(need);
+        if (after > S.t) {
+          S.deferred.push({cmd, src, id, t: S.t, at: after});
+          batchAdd(need, after + 2.0);
+          S.log.push({t: +S.t.toFixed(2), deferred: cmd.name || cmd.action, why: 'an earlier part of the same request uses those parts'});
+          const did = 'right after the part before it: ' + didAhead(cmd);
+          emit({kind: cmd.action, name: cmd.name, id, src, phase: 'queued', args: cmd, did});
+          return {ok: true, id, did, queued: true};
+        }
+      }
+      if (seqOn() && (cmd.action === 'pose' || cmd.action === 'gesture') && engineOn && engine.armsDriven) {
+        const need = armsOf(cmd), dr = need.l || need.r || need.head ? engine.armsDriven() : null;
+        if (dr && ((need.l && dr.l) || (need.r && dr.r) || (need.head && dr.head))) {
+          S.deferred.push({cmd, src, id, t: S.t});
+          S.log.push({t: +S.t.toFixed(2), deferred: cmd.name || cmd.action, why: 'the move it is doing drives those paws'});
+          const did = 'once the move it is doing now ends: ' + didAhead(cmd);
+          emit({kind: cmd.action, name: cmd.name, id, src, phase: 'queued', args: cmd, did});
+          return {ok: true, id, did, queued: true};
+        }
+      }
       let ok = false, err = null;
       try { ok = command0(cmd, src) !== false; } catch (e) { err = e; }
+      if (ok && seqOn() && (cmd.action === 'pose' || cmd.action === 'gesture')) batchRan(cmd);   // moves
       if (ok) thinkEnd('a commanded ' + (cmd.action || 'command'), 0.3);   // any commanded action replaces the thinking
       const did = ok ? cmdDid(cmd) + (S.swapNote || '') : null;
       const reason = ok ? undefined : err ? 'error: ' + String(err).slice(0, 80) : cmdWhyNot(cmd);
@@ -2201,6 +2278,69 @@
       return ok ? {ok: true, id, did} : {ok: false, id, reason};
     }
     S.cmdN = 0;
+    // deferred arm commands (above) — the paws a pose / gesture needs, and the frame-by-frame release
+    S.deferred = [];
+    let seqParts = opts.seqParts;
+    if (seqParts === undefined) { try { seqParts = new URLSearchParams(globalThis.location.search).get('seqparts') !== '0'; } catch (e) { seqParts = true; } }
+    function seqOn() { return !!seqParts && cfg.seqParts !== false; }
+    const FACE_GEST = /^(nod|nod_yes|shake|shake_head|head_shake|wink|blink|look_around|tongue|tongue_out|brow_raise|eyebrow|ear_wiggle|ear_flick|smile|laugh_face|head_tilt|tilt|yawn|kiss_face|pout|puff_cheeks|cheeks)$/;
+    const HEAD_GEST = /^(nod|nod_yes|yes|shake|shake_head|head_shake|no|head_tilt|tilt|tilt_head|head_bob|look_around)$/;
+    function armsOf(c) {
+      const need = {l: false, r: false, head: false}, mark = k => { const m = /^(?:hand|shoulder|point|thumb|fingers)_([lr])(?:_|$)/.exec(k); if (m) need[m[1]] = true; if (/^head_(yaw|pitch|roll)$/.test(k) || k === 'head') need.head = true; };
+      for (const k of Object.keys(c.targets || {})) mark(k);
+      for (const p of Array.isArray(c.parts) ? c.parts : []) { if (p === 'hands' || p === 'arms' || p === 'both_hands') need.l = need.r = true; else mark(String(p)); }
+      if (c.action === 'gesture' && !need.l && !need.r) {
+        const n = String(c.name || '').toLowerCase().replace(/[\s-]+/g, '_');
+        if (!FACE_GEST.test(n)) { if (c.side === 'l' || c.side === 'r') need[c.side] = true; else need.l = need.r = true; }
+      }
+      if (c.action === 'gesture' && HEAD_GEST.test(String(c.name || '').toLowerCase().replace(/[\s-]+/g, '_'))) need.head = true;
+      return need;
+    }
+    S.batch = []; S.deferredMoves = [];
+    const BATCH_S = 0.35, SHOW_S = 1.2;   // one request's parts arrive within BATCH_S; a pose is shown SHOW_S before the next part
+    function overlap(a, b) { return (a.l && b.l) || (a.r && b.r) || (a.head && b.head); }
+    function batchAfter(need) {   // -> when an earlier part of this request is done with those parts (0 = free now)
+      let at = 0;
+      for (const e of S.batch) if (S.t - e.t <= BATCH_S + 1e-6 && e.until > S.t && overlap(e.need, need)) at = Math.max(at, e.until);
+      return at;
+    }
+    function didAhead(c) {   // what a waiting command will do (cmdDid reads the gesture now playing)
+      if (c.action !== 'gesture') return cmdDid(c);
+      const n = String(c.name || '').toLowerCase().replace(/[\s-]+/g, '_');
+      return gestDid(n, null, 0) + (+c.repeat > 1 ? ` ${c.repeat} times` : '');
+    }
+    function batchAdd(need, until) { S.batch = S.batch.filter(e => S.t - e.t <= 30); S.batch.push({t: S.t, need, until}); }
+    function batchRan(cmd) {
+      const need = armsOf(cmd); if (!need.l && !need.r && !need.head) return;
+      let until = S.t + clamp((+cmd.ease_ms || 330) / 1000, 0.12, 3) + SHOW_S;
+      if (cmd.action === 'gesture') { const G = S.gestures[S.gestures.length - 1]; if (G && G.src === 'cmd' && G.t0 === S.t) until = S.t + (Number.isFinite(G.dur) ? Math.min(G.dur, 6) : 2.0); }
+      batchAdd(need, until);
+    }
+    function deferStep() {
+      if (S.deferredMoves.length) {
+        const due = S.deferredMoves.filter(q => S.t >= q.at); S.deferredMoves = S.deferredMoves.filter(q => S.t < q.at);
+        for (const q of due) {
+          if (!engineOn) continue;
+          // the part before it has been shown: its held pose lets go of the paws / head the move takes (else it would come back after the move)
+          const mp = engine.movePaws ? engine.movePaws(q.cmd.name) : {l: true, r: true, head: true};
+          for (const p in S.holds) if ((mp.l && /^(hand|shoulder|point|thumb|fingers)_l(_|$)/.test(p)) || (mp.r && /^(hand|shoulder|point|thumb|fingers)_r(_|$)/.test(p)) || (mp.head && /^head_(yaw|pitch|roll)$/.test(p))) releaseHold(p, 0.35);
+          const r = engine.command(q.cmd, q.src, q.id); if (r && r.ok && S.kf.length) kfInterruptAll('replaced by a new move');
+        }
+      }
+      if (!S.deferred.length) return;
+      const dr = engineOn && engine.armsDriven ? engine.armsDriven() : {l: false, r: false, head: false};
+      const keep = [];
+      for (const q of S.deferred) {
+        if (S.t - q.t > 30) { S.log.push({t: +S.t.toFixed(2), dropped: q.cmd.name || q.cmd.action, why: 'the move never ended'}); emit({kind: q.cmd.action, name: q.cmd.name, id: q.id, src: q.src, phase: 'fail', args: q.cmd, reason: 'the move it was doing did not end'}); continue; }
+        const need = armsOf(q.cmd);
+        if ((q.at && S.t < q.at) || (need.l && dr.l) || (need.r && dr.r) || (need.head && dr.head) || keep.length) { keep.push(q); continue; }   // in order: one after another
+        let ok = false; try { ok = command0(q.cmd, q.src) !== false; } catch (e) { ok = false; }
+        if (ok) batchRan(q.cmd);
+        const did = ok ? cmdDid(q.cmd) : null;
+        if (q.cmd.action !== 'gesture' || !ok) emit({kind: q.cmd.action, name: q.cmd.name, id: q.id, src: q.src, phase: ok ? 'start' : 'fail', args: q.cmd, did, reason: ok ? undefined : cmdWhyNot(q.cmd)});
+      }
+      S.deferred = keep;
+    }
     function cmdDid(c) {
       const hold = c.hold === true || c.hold === 'true' ? (S.pr && S.pr.on ? ' and holding it for a little while (it goes back to normal on its own)' : ' and holding it') : '';
       switch (c.action) {
@@ -3597,7 +3737,8 @@
     function step(dt, inputs = {}) {
       dt = clamp(+dt || 0, 0, 0.1);
       S.t += dt; S.frame++;
-      const dbg = S.dbg;   // rig probe: per-frame records (only while setProbe(true); writes S.dbg and nothing else)
+      if ((S.deferred && S.deferred.length) || (S.deferredMoves && S.deferredMoves.length)) deferStep();   // moves
+      const dbg = S.dbg;   // per-frame records (only while setProbe(true); writes S.dbg and nothing else)
       if (dbg) dbgBegin(dbg);
       // the page's PLAYBACK (audio tap) time for this frame → the offset between the two clocks (playGesture at)
       if (Number.isFinite(+inputs.playT) && inputs.playT !== null) S.playOff = S.t - +inputs.playT;
@@ -3642,6 +3783,18 @@
             pr.smile_dev = (+pr.smile || 0) - S.priorSmile;
           }
         } catch (e) { pr = null; S.priorErr = String(e).slice(0, 120); }
+        if (pr && typeof pr === 'object' && cfg.priorFaceHz > 0) {   // de-jitter the prior's face (see DEFAULTS)
+          const PF = S.prFace || (S.prFace = {});
+          for (const k of ['brow_l', 'brow_r', 'squint', 'eye_wide']) {
+            const x = +pr[k] || 0, F = PF[k] || (PF[k] = new Spring(cfg.priorFaceHz, 1, x));
+            pr[k] = F.step(x, dt);
+          }
+          if (cfg.priorGazeHz > 0) for (const k of ['gaze_x', 'gaze_y']) {
+            const x = +pr[k] || 0, F = PF[k] || (PF[k] = {y: x});
+            if (Math.abs(x - F.y) > cfg.priorGazeJump) F.y = x; else F.y = lp(F.y, x, dt, 1 / (2 * Math.PI * cfg.priorGazeHz));
+            pr[k] = F.y;
+          }
+        }
         S.priorOut = pr;
       }
       const usePrior = pr && typeof pr === 'object';
@@ -3729,6 +3882,12 @@
       B.rate = lp(B.rate, (0.22 + 0.06 * S.mood.arousal) * (av.speaking ? 0.8 : 1), dt, 3);
       let breathT;
       if (av.speaking) { B.speakEx = (B.speakEx ?? 0.4) - 0.25 * dt; breathT = Math.max(-0.8, B.speakEx); }
+      else if (cfg.idleVary) {   // each cycle its own period and depth (drawn at the zero crossing: no step)
+        B.ph += 2 * Math.PI * B.rate * (B.rk || 1) * dt;
+        if (B.ph >= 2 * Math.PI) { B.ph -= 2 * Math.PI; B.cyc = (B.cyc || 0) + 1; B.rk = UB(0.87, 1.15); B.dk = UB(0.8, 1.2);
+          if (B.cyc >= (B.deepAt || (B.deepAt = 5 + Math.floor(UB(0, 4))))) { B.cyc = 0; B.deepAt = 5 + Math.floor(UB(0, 4)); B.dk = 1.35; B.rk = 0.8; } }
+        const sn = Math.sin(B.ph); breathT = (B.dk || 1) * (0.6 * sn + 0.12 * sn * Math.abs(sn)); B.speakEx = 0.5;
+      }
       else { B.ph += 2 * Math.PI * B.rate * dt; const sn = Math.sin(B.ph); breathT = 0.6 * sn + 0.12 * sn * Math.abs(sn); B.speakEx = 0.5; }
       if (B.inhaleAt !== undefined && t - B.inhaleAt < 0.45) breathT = 0.85;
       const sg = t - B.sigh; if (sg >= 0 && sg < 2.4) breathT = sg < 0.8 ? lerp(breathT, 1, mj(sg / 0.8)) : lerp(1, -0.7, mj((sg - 0.8) / 1.6));
@@ -3846,6 +4005,10 @@
       if (lpOn) learnedPass(dt, preG, {fl, ewStart, perkEnv, pk, greetEnv, flashEnv, curious, ep, ax: S.user.ax});
       if (listener) listenerPass(o, dt);   // planner contract §3: the listener's face / gaze / posture under the commanded layers
       if (programLayer) programPass(o, dt, inputs);   // standing-behaviour programs over the listener, under commands
+      if (eng && engine.camDirect) {   // (a planned whole-body move still waiting to play primes the frame from its parsed extent)
+        let kp = NaN; for (const J of S.kf) if (J.legs && !J.term && !(J.fr && J.fr.started) && (!J.rig || J.wideHint)) kp = Math.max(Number.isFinite(kp) ? kp : 0, clamp(0.3 + 0.8 * Math.max(J.ext || 0, (J.pl && J.pl.st && J.pl.st.ext) || 0), 0.3, 0.85));
+        engine.camDirect(o, dt, kp);
+      }   // the framing director, the last camera stage (?camdir=0 = off)
       if (dbg) dbgEnd(dbg);   // the keyframe / feeling-post / map records; this frame's records are complete
       S.lastOut = o; S.mode = gz.mode;
       return o;

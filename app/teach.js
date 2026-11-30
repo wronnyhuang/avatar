@@ -62,9 +62,12 @@
     sayCapS: 2.6,             // never wait more than this much of a long line
     prefireFrac: 0.78,        // the next item's line is asked for when the current item is this far through (prefire on)
     prefire: false,           // off: say -> write -> step back + say -> write (the line while still writing hid the text)
-    turnEvery: [2, 3],        // a full half-turn to the user every N items (the others: over the shoulder)
-    talkTurn: 0.5,            // talking pose: the feet turn this fraction of the way from the board toward the user
-    tvKeepS: 240,             // devloop: a TV picture shown this recently keeps the TV in the board's framing
+    turnEvery: [2, 3],        // a full half-turn to him every N items (the others: over the shoulder)
+    glanceEvery: 0,           // a look back at him between words, at most this often (s; 0 = off, the default; ?glance=1 = 3.5)
+    glanceS: 0.8,             // ... the pen-up hop that carries it (s)
+    glanceGap: 0.06,          // ... only on a hop this long (H): between words / parts, not inside a letter
+    talkTurn: 0.5,            // talking pose: the feet turn this fraction of the way from the board toward him
+    tvKeepS: 240,             // a TV picture shown this recently keeps the TV in the board's framing
     idleHomeS: 40,            // at a station with nothing to do this long -> back home
     presentS: 3.0,            // presenting pose at the TV (open paw toward it)
     presentReach: 0.62,       // how far the paw goes out toward the screen (was 0.22: a paw at the chest, no pointing arm to see); setConfig({presentReach: 0.22}) = the old pose
@@ -154,6 +157,9 @@
   function createTeach(o) {
     o = o || {};
     const cfg = Object.assign({}, CFG, o.cfg || {});
+    let glanceQ = null; try { glanceQ = new URLSearchParams(globalThis.location.search).get('glance'); } catch (e) { glanceQ = null; }
+    if (glanceQ === '1' && !(cfg.glanceEvery > 0)) cfg.glanceEvery = 3.5;
+    const GLANCE = () => glanceQ !== '0' && cfg.glanceEvery > 0;   // default OFF (measured +8-13 % lesson time); ?glance=1 / teach.glanceEvery 3.5 = on
     const now = o.now || (() => Date.now());
     const sec = () => now() / 1000;
     const log = r => { if (o.log) { try { o.log(r); } catch (e) {} } };
@@ -410,7 +416,10 @@
       let from = gripOf(B, first, 0.07);
       paths.forEach((S, si) => {
         const A = gripOf(B, S.P[0], cfg.hover), dA = len3(sub3(A, from));
-        steps.push(penUp(s, from, A, Math.max(cfg.penUpMin, dA / cfg.penUpSpeed), B, S.P[0]));
+        // between words (a long pen-up hop) at most every glanceEvery s, a short look back at him (the face
+        // reads again mid-lesson; the hop takes glanceS); ?glance=0 / teach.glanceEvery 0 = off
+        const gl = si > 0 && GLANCE() && dA > cfg.glanceGap && sec() - (T.glanceAt || 0) > cfg.glanceEvery;
+        steps.push(penUp(s, from, A, Math.max(cfg.penUpMin, dA / cfg.penUpSpeed, gl ? cfg.glanceS : 0), B, S.P[0], undefined, gl));
         steps.push(traceStep(B, item, si + ((opt && opt.first) || 0), S, s));
         from = gripOf(B, S.P[S.P.length - 1], cfg.hover);
       });
@@ -431,14 +440,14 @@
       if (r.err > 0.006) { const r2 = k.invW(s, tgt, [0, 0, 0], 14); if (r2.err < r.err - 0.002) r = r2; }
       pw.tgt = tgt; pw.hd = r.h; pw.hdFor = tgt; pw.err = r.err;
     }
-    function penUp(s, A, Bp, dur, B, lookTip, kind) {   // chalk off the board: a short world-straight hop with a little lift
+    function penUp(s, A, Bp, dur, B, lookTip, kind, glance) {   // chalk off the board: a short world-straight hop with a little lift
       const k = K();
-      return {name: 'pen up', dur, s, start() { const pw = k.E.paw[s]; pw.ctrlT = 1; pw.hd = null; pw.follow = null; pw.keep = true; this.A = A; },
+      return {name: 'pen up', dur, s, start() { const pw = k.E.paw[s]; pw.ctrlT = 1; pw.hd = null; pw.follow = null; pw.keep = true; this.A = A; if (glance) T.glanceAt = sec(); },
         update(tt) {
           const pw = k.E.paw[s], u = clamp(tt / dur, 0, 1), m = mj(u);
           setTgt(s, add3(lerp3(this.A, Bp, m), mul3(B.n, 0.012 * Math.sin(Math.PI * u))));
           aimTool(kind || 'chalk', s, B);
-          if (lookTip) lookAt(lerp3(tipOf(B, this.A, kind), lookTip, m));
+          if (glance && u > 0.08 && u < 0.78) lookUser(); else if (lookTip) lookAt(lerp3(tipOf(B, this.A, kind), lookTip, m));
           return u >= 1;
         }};
     }

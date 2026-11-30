@@ -957,6 +957,69 @@ def _num_ok(n: float, cmds: list) -> bool:
     return False
 
 
+UNKNOWN_STYLE_TO_PLANNER = True   # set from config planner.unknown_style_to_planner (Planner.__init__)
+# the twin of app/moves.js styleKnown / matcherDefer (tests/moves_test.cjs pins the parity): a move
+# whose style names something the library has no routine for ("do the bhangra", "walk like a penguin") is not the generic
+# move -> the planner plans it. config planner.unknown_style_to_planner false = off (the old generic fallback).
+_DSTYLE_KEYS = {"happy", "disco", "robot", "silly", "hiphop", "ballet", "salsa", "twist", "chicken", "shimmy"}
+_DSTYLE_KW = [(["robot", "robotic", "robots", "mechanical", "machine", "android"], "robot"),
+              (["disco", "funk", "funky", "groove", "groovy", "grooving", "70s", "1970s", "seventies", "boogie"], "disco"),
+              (["silly", "goofy", "goof", "goofball", "crazy", "funny", "wild", "wacky", "weird", "wiggly", "zany"], "silly"),
+              (["hip hop", "hiphop", "hip-hop", "hip_hop", "rap", "street"], "hiphop"),
+              (["ballet", "graceful", "elegant", "gentle", "slow"], "ballet"),
+              (["salsa", "latin"], "salsa"), (["twist"], "twist"), (["chicken", "chickens", "bird", "birdie", "flap", "flapping", "flappy"], "chicken"),
+              (["shimmy", "shake", "shaky"], "shimmy"),
+              (["happy", "fun", "party", "cheer", "cheery", "cheerful", "cheering", "joy", "joyful", "joyous", "celebrate", "celebrating", "celebration", "celebratory", "excited", "exciting", "excitement", "bouncy", "victory", "birthday", "fancy", "lively",
+                "upbeat", "energetic", "cool"], "happy")]
+_DSTYLE_GENERIC = set(("a an the some any kind sort type of style styled dance dances dancing danc move moves routine step steps little bit lil "
+                       "quick short big long small tiny nice good great real really very super cute your own my his her our for with in on to and like da "
+                       "fast faster quickly speedy sped up mini quick music song beat").split())
+_MANNER = {"back", "front", "side", "circle", "one_foot", "tiptoe", "march", "curtsy", "play_dead", "dead", "deep", "low", "high",
+           "crazy", "dizzy", "excited", "fancy", "funky", "funny", "goofy", "graceful", "happy", "sad", "silly", "spooky", "victory", "wiggly", "wild",
+           "big", "small", "little", "quick", "slow", "fast", "normal", "gentle"}
+_DPATH = {"circle", "one", "foot", "one_foot", "tiptoe", "back", "front", "side", "place", "spot", "around"}
+_DANCE_ALIASES = {"dance", "boogie", "groove"}
+
+
+def _kw_words(x) -> list:
+    return [w for w in re.split(r"[^a-z0-9]+", re.sub(r"[_-]+", " ", str(x or "").lower())) if w]
+
+
+def dance_style(style):
+    sw = str(style or "").lower()
+    if not sw:
+        return None
+    flat = re.sub(r"[\s_-]+", "", sw)
+    if flat in _DSTYLE_KEYS:
+        return flat
+    w = _kw_words(sw)
+    cov = [x in _DSTYLE_GENERIC for x in w]
+    pick = None
+    for kws, k in _DSTYLE_KW:
+        for kw in kws:
+            ks = re.sub(r"[_-]+", " ", kw).split(" ")
+            for i in range(len(w) - len(ks) + 1):
+                if all(w[i + j].startswith(q[:-1]) if q.endswith("*") else w[i + j] == q for j, q in enumerate(ks)):
+                    for j in range(len(ks)):
+                        cov[i + j] = True
+                    pick = pick or k
+    return pick if pick and all(cov) else None
+
+
+def style_known(name, style) -> bool:
+    sw = str("" if style is None else style).strip().lower()
+    if not sw:
+        return True
+    n = re.sub(r"[\s-]+", "_", str(name or "").lower())
+    if n in _DANCE_ALIASES:
+        return bool(dance_style(sw)) or all(w in _DPATH or w in _DSTYLE_GENERIC for w in _kw_words(sw))
+    return all(w in _MANNER or w in _DSTYLE_GENERIC for w in _kw_words(sw))
+
+
+def matcher_defer(cmds) -> list:
+    return [c for c in cmds or [] if c.get("action") == "move" and c.get("style") not in (None, "") and not style_known(c.get("name"), c.get("style"))]
+
+
 def library_check(character: str, description: str, matcher, traits: dict, act: bool):
     """-> (cmds | None, why). None = the planner's turn (the matcher misses or would lose part of the request)."""
     try:
@@ -971,6 +1034,8 @@ def library_check(character: str, description: str, matcher, traits: dict, act: 
     except Exception as e:  # noqa: BLE001
         return None, f"understood error {type(e).__name__}"
     cmds = [h["cmd"] for h in hits]
+    if UNKNOWN_STYLE_TO_PLANNER and matcher_defer(cmds):
+        return None, "style with no routine"   # the planner plans "do the bhangra" / "walk like a penguin"
     for c in cmds:
         a = c.get("action")
         if not act:
@@ -2286,6 +2351,8 @@ class Planner(_SemanticPlanner):
             c["enabled"] = bool(cfg)
         self.cfg = c
         self.log = log
+        global UNKNOWN_STYLE_TO_PLANNER   # moves
+        UNKNOWN_STYLE_TO_PLANNER = c.get("unknown_style_to_planner", True) is not False
         self.cache_dir = cache_dir
         self.prompts = load_prompts(prompt_dir)
         import charcaps; charcaps.alias_prompts(self.prompts)   # juno, junor and the mascots plan with the muse's prompt
