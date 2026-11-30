@@ -9,6 +9,8 @@ All integers little-endian.
                bit1 = mu-law payload (n bytes instead of 2n)
   'R' rig    : 0x52, flags, uint16 n, float64 t (playback-timeline s), n x int16 = value * 10000 (clamped +-3.2767)
                -- the binary form of {"type":"rig","t":..,"a":[...]} (latency: ~160 B instead of ~600 B)
+  'R' + live : flags bit1 (never with bit0) = after the n values: uint8 k, k x uint16 positions (into
+               the n values) of the reflex columns the renderer takes LIVE (newest vector, not timeline-interpolated)
   'J' json   : 0x4A, UTF-8 JSON  (HTTP transport only)
   'R' + rx   : (learned-reaction mode only) flags bit0 = after the n values: uint8 m, m x (uint8 index,
                int16 alpha*1e4, int16 beta*1e4), int16 reflex-blink*1e4 — per rig channel final = alpha*learned + beta
@@ -46,6 +48,7 @@ U = 0x55                           # unified mode: raw MediaPipe result
 U_HDR = struct.Struct("<BBHdHHB")  # 17 bytes: type, kind, n, t, w, h, present
 U_FACE, U_POSE, U_HANDS = 1, 2, 3
 R_RX = 1                           # 'R' flags bit0: learned-mode extension follows
+R_LIVE = 2                         # 'R' flags bit1: live-column list follows (plain 'R' only)
 R_HDR = struct.Struct("<BBHd")     # 12 bytes
 RIG_SCALE = 10000.0
 M_ULAW, M_16K = 1, 2               # 'M' flags
@@ -109,6 +112,18 @@ def unpack_rig(msg: bytes) -> tuple[float, list[float]]:
     _, _flags, n, t = R_HDR.unpack_from(msg, 0)
     v = np.frombuffer(msg, "<i2", count=n, offset=R_HDR.size).astype(np.float64) / RIG_SCALE
     return t, [round(float(x), 4) for x in v]
+
+
+def unpack_rig_live(msg: bytes) -> list[int] | None:
+    """the live-column positions of a plain 'R' (flags bit1), or None (absent / malformed / learned form)."""
+    _, flags, n, _t = R_HDR.unpack_from(msg, 0)
+    off = R_HDR.size + 2 * n
+    if not (flags & R_LIVE) or flags & R_RX or len(msg) < off + 1:
+        return None
+    k = msg[off]
+    if not k or len(msg) < off + 1 + 2 * k:
+        return None
+    return [int(i) for i in np.frombuffer(msg, "<u2", count=k, offset=off + 1) if i < n]
 
 
 def unpack_rig_rx(msg: bytes) -> tuple[float, np.ndarray, list[tuple[int, float, float]] | None, float]:

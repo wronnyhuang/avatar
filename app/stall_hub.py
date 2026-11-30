@@ -49,7 +49,7 @@ def cfg(raw) -> dict:
 def page_cfg(c: dict) -> dict:
     """What the page's watchdog gets in the session config (its own thresholds keep their defaults unless set)."""
     out = {"enabled": bool(c.get("enabled", True))}
-    for k in ("detect_ms", "first_ms", "static_ms", "alert_ms", "content", "tick_ms", "hub_max", "hub_repeat_ms"):
+    for k in ("detect_ms", "first_ms", "static_ms", "alert_ms", "content", "tick_ms", "hub_max", "hub_repeat_ms", "paused_re"):
         if k in c:
             out[k] = c[k]
     return out

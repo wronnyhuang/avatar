@@ -12,6 +12,11 @@ body{max-width:760px;margin:0 auto;padding:10px 10px calc(16px + env(safe-area-i
 #cv{width:100%;height:100%;display:block;object-fit:contain}
 #ph{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--dim);font-size:14px;text-align:center;padding:12px}
 #ph .big{font-size:64px;line-height:1}
+#ph .big svg{width:96px;height:96px}  /* the SVG characters had no size here (an empty black box while warming) */
+#ph .big{animation:phbreathe 3.2s ease-in-out infinite}
+@keyframes phbreathe{0%,100%{transform:scale(1) translateY(0)}50%{transform:scale(1.06) translateY(-3px)}}
+.nopulse #ph .big{animation:none}
+@media (prefers-reduced-motion:reduce){#ph .big{animation:none}}
 #hud{position:absolute;left:6px;top:6px;font:11px/1.35 ui-monospace,Menlo,monospace;background:#000a;color:#cfe3ff;padding:4px 6px;border-radius:6px;white-space:pre;pointer-events:none;display:none}
 #caps{min-height:3.2em;margin:8px 2px 0;font-size:15px}
 #caps div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -88,6 +93,8 @@ body{padding-bottom:calc(92px + env(safe-area-inset-bottom))}
 'use strict';
 const SR = 24000;
 const Q = new URLSearchParams(location.search);
+if (Q.get('warmpulse') === '0') document.documentElement.classList.add('nopulse');   // ?warmpulse=0 = still icon
+const HALFTURN_DEFAULT = false;  // the half-turn drop (voice.js "half turn"): OFF — measured no change on the real-voice harness (answered-early 1/22 vs 1/22, onset equal); ?halfturn=1 = on
 const K = Q.get('k') || '';
 const BASE = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
 const HDR = {'x-requested-with': 'avatar-live'};
@@ -257,6 +264,7 @@ const S = {
   wst: null, voicedRanges: [], userEndCt: null, prevTurnCt: -1, turnsNew: [], lastFA: null,
   st: {late: 0, dropped: 0, decErr: 0, keyReq: 0, pollErr: 0, upErr: 0, framesIn: 0, skippedSeq: 0, dDelta: 0},
   rtt: [], uprtt: [], sync: [], shownTimes: [], lastUnder: 0, underTimes: [], vlag: 0, vlEx: [], vlUps: 0, vlMax: 0,
+  pIv: [], pRaf: 0, pRafMax: 0,   // draw intervals + rAF gaps for the stats' pace block
 };
 const gen = {n: 0};
 
@@ -318,11 +326,30 @@ function down16(pcm) {
   DS.tail = buf.slice(buf.length - T); DS.next = p - (buf.length - T);
   return Int16Array.from(out, v => Math.max(-32768, Math.min(32767, Math.round(v))));
 }
-function rigMsg(t, a) {
-  const m = new Uint8Array(12 + 2 * a.length), dv = new DataView(m.buffer);
-  m[0] = 0x52; dv.setUint16(2, a.length, true); dv.setFloat64(4, t, true);
+function rigMsg(t, a, live) {
+  const k = live && live.length ? Math.min(255, live.length) : 0;   // flags bit1 + [uint8 k][k x uint16 position]
+  const m = new Uint8Array(12 + 2 * a.length + (k ? 1 + 2 * k : 0)), dv = new DataView(m.buffer);
+  m[0] = 0x52; m[1] = k ? 2 : 0; dv.setUint16(2, a.length, true); dv.setFloat64(4, t, true);
   for (let i = 0; i < a.length; i++) dv.setInt16(12 + 2 * i, Math.max(-32768, Math.min(32767, Math.round(a[i] * 10000))), true);
+  if (k) { const o = 12 + 2 * a.length; m[o] = k; for (let i = 0; i < k; i++) dv.setUint16(o + 1 + 2 * i, live[i], true); }
   return m;
+}
+// while the avatar is quiet (no voice tapped or coming for RL.QUIET s) the reflex columns — gaze,
+// attention head turns, nod-back, wave-back hands — are marked LIVE in each rig vector: the renderer samples them up to
+// ~lookahead ahead of the frame's timeline instant (anim/rig.py _live_target; frames are rendered that far behind the
+// newest vector), so a reflex shows ~that much sooner. Speech-coupled motion stays on the timeline (nothing is live while
+// it speaks, nor for RL.QUIET s after). OPT-IN: ?reflexlive=1 or config reflex_live:true = on; default off —
+// with it on, a live A/B showed reply onsets with the picture > 150 ms behind the heard voice
+// 19% vs 8% off (n 105 / 87), unexplained. An old renderer ignores the list.
+const RL = {QUIET: 0.3, COLS: new Set(['gaze_x', 'gaze_y', 'head_yaw', 'head_pitch', 'head_roll',
+  'hand_l_x', 'hand_l_y', 'hand_l_z', 'hand_r_x', 'hand_r_y', 'hand_r_z', 'hand_l_open', 'hand_r_open', 'hand_l_turn', 'hand_r_turn',
+  'thumb_l', 'thumb_r', 'shoulder_l', 'shoulder_r']), names: null, pos: [], loudT: -1e9};
+function reflexLive(names, rt, talking) {
+  if (Q.get('reflexlive') !== null ? Q.get('reflexlive') !== '1' : !(S.cfg && S.cfg.reflex_live === true)) return null;
+  if (talking || rt < RL.loudT) RL.loudT = rt;
+  if (rt - RL.loudT < RL.QUIET) return null;
+  if (RL.names !== names) { RL.names = names; RL.pos = []; names.forEach((n, i) => { if (RL.COLS.has(n)) RL.pos.push(i); }); }
+  return RL.pos.length ? RL.pos : null;
 }
 
 // learned-reaction mode (?react=learned | config react_mode): the server's planner owns the slow motion layers.
@@ -384,6 +411,7 @@ function pushMp(mdl, msg) {
 
 function pushPlayback(s0, pcm, silent) {
   if (!S.live) return;
+  S.tapEnd = s0 + 480;                                                    // the newest tapped voice
   const q = S.upQ, last = q[q.length - 1];
   if (silent && last && last[0] === 0x50 && (last[1] & 1)) {             // extend the previous silent run
     const dv = new DataView(last.buffer, last.byteOffset, 16);
@@ -414,7 +442,10 @@ async function startDirect(vmode) {
   const bus = S.ctx.createGain();                 // stable entry point: survives re-dials (character switch)
   D.bus = bus;
   const startMs = +(Q.get('delay') || localStorage.getItem('avatar.delay') || 250);
-  D.play = await AvatarVoice.createPlayout(S.ctx, bus, {delayMs: startMs, minMs: +(Q.get('dmin') || 60), maxMs: +(Q.get('dmax') || (S.cfg && S.cfg.delay_max_ms) || 400), aecOut: Q.get('aecout') !== '0',
+  // the voice delay also steps inside short pauses (?dcatch=0 / config delay_catchup:false = the old whole-line rule)
+  const dcatch = Q.get('dcatch') === 'ab' ? 'ab' : Q.get('dcatch') !== null ? Q.get('dcatch') !== '0' : !!(S.cfg && S.cfg.delay_catchup);   // 'ab': off, switchable (tests)
+  D.play = await AvatarVoice.createPlayout(S.ctx, bus, {delayMs: startMs, minMs: +(Q.get('dmin') || 60), maxMs: +(Q.get('dmax') || (S.cfg && S.cfg.delay_max_ms) || 400), aecOut: Q.get('aecout') !== '0', catchup: dcatch,
+    catchDownMinMs: Q.get('dcdown') ? +Q.get('dcdown') : undefined, catchDownGapMs: Q.get('dcgap') ? +Q.get('dcgap') : undefined,
     onStart: ct => { S.base = ct + D.play.delayMs() / 1000; S.D = D.play.delayMs() / 1000; },
     onDelay: d => { if (D.play.startCt !== null) { S.base = D.play.startCt + d; S.D = d; } localStorage.setItem('avatar.delay', Math.round(d * 1000)); },
     onChunk: (s0, pcm, silent, ct, first, rms) => {
@@ -518,6 +549,12 @@ function makeVoice() {
     renewMs: Q.get('renew_s') ? +Q.get('renew_s') * 1000 : 0, planner: plannerReq(),
     gate: Q.get('gate') !== '0', gateRef: D.play ? D.play.out : null, hardDuplex: $('eg').checked, audible: () => !!(D.play && D.play.avatarVoice().voiced), effort: Q.get('effort') || '', style: Q.get('style') || '', early: Q.get('early') !== '0',
     micFir: Q.get('micfir') !== '0',   // the Gemini mic's anti-aliased 16 kHz resample; ?micfir=0 = the old sample picking (A/B)
+    pcmJoin: Q.get('pcmjoin') !== '0',   // the Gemini player's exact chunk joins; ?pcmjoin=0 = the old join (dropped a sample per chunk)
+    gemCraft: Q.get('gcraft') === null ? undefined : Q.get('gcraft') !== '0', gemNoInt: Q.get('gnoint') === null ? undefined : Q.get('gnoint') === '1',   // convo (gemini_live.py)
+    echoDrop: Q.get('echodrop') === '1',   // no reply to its own words heard back (voice.js "self-echo"); default off until measured
+    tapDrop: Q.get('tapdrop') !== '0',   // a tap stops the rest of a Gemini reply (it kept streaming in and playing)
+    camTwoStep: Q.get('camtwostep') !== '0' && !(S.cfg && S.cfg.cam_two_step === false),   // see_camera on Gemini = result, frame, then the answer (voice.js "camera")
+    halfTurn: Q.get('halfturn') === null ? (S.cfg && typeof S.cfg.halfturn === 'boolean' ? S.cfg.halfturn : HALFTURN_DEFAULT) : Q.get('halfturn') !== '0',   // drop a reply that arrives while he is speaking again (voice.js "half turn")
     onState: (st, d) => {
       if (st === 'live' && D.alog && v.sendNote) { try { v.sendNote(D.alog.summary()); D.alogNoteVer = D.alog.version(); } catch (e) {} }   // speech
       if (D.voice !== v) return;
@@ -590,7 +627,7 @@ function makeVoice() {
       if (who === 'you' && D.vt) D.vt.userText(text, fin);   // voice tools: the user's words for the what-if guard
       if (who === 'you' && D.teach) teachHeard(text, fin); } },   // teach: stop words + a change of subject end the lesson
     onActivity: (k, info) => { if (k === 'speech') D.userSpokeAt = performance.now(); intentSpeech(k, info && info.startedAt); if (!D._act || performance.now() - D._act > 5000) { D._act = performance.now(); sendCtl({type: 'activity'}); } },   // intent: intentSpeech
-    onInterrupt: () => { if (D.play && D.voice === v) D.play.flush(); if (D.cos && D.voice === v) D.cos.cancel('cleared'); },
+    onInterrupt: () => { if (D.play && D.voice === v) { D.play.flush(); lipCut(); } if (D.cos && D.voice === v) D.cos.cancel('cleared'); },
     // speech: the user's speech start flushes a changed action log into context (before the user's question ends) and is a
     // barge-in for the co-speech plan when the avatar is audible; a cancelled / truncated reply cancels its gestures
     onUserSpeech: (ph) => { if (D.voice === v && ph === 'start') intentSpeech('speech', undefined, true); if (D.voice === v && D.vt) D.vt.userSpeech(ph);   // voice tools: start / stop for the what-if guard
@@ -705,13 +742,33 @@ function tapInterrupt(ev) {
   const audible = (D.play && D.play.avatarVoice && D.play.avatarVoice().voiced) || (v.speaking && v.speaking());
   if (!audible) return;
   if (v.mode === 'realtime' && v.send) { v.send({type: 'response.cancel'}); v.send({type: 'output_audio_buffer.clear'}); }
-  if (D.play && D.play.flush) D.play.flush();
+  if (D.play && D.play.flush) { D.play.flush(); lipCut(); }
   if (D.cos) { try { D.cos.cancel('tap'); } catch (x) {} }
   if (v.openMic) v.openMic(2500);
   D.taps = (D.taps || 0) + 1; sendCtl({type: 'activity', tap_interrupt: D.taps});
   setStatus('Interrupted — go ahead', 'live');
 }
 document.getElementById('stage').addEventListener('pointerdown', tapInterrupt);
+// the frames already made for the voice just muted (up to the voice delay of them) would keep the mouth
+// talking in silence: tell the renderer where the cut is (the frame after the one on screen .. the newest tapped voice);
+// it closes their mouths and renders again those still in time (V flags bit 4; addFrame keeps the newer one).
+// OFF by default: config lip_cut:true (or ?lipcut=1) turns it on, ?lipcut=0 forces it off.  Replacements go through the
+// encoder with an earlier frame number (pts): measured with libx264 (hub), not yet with NVENC (cloud).
+function slotPerf(t) { return audioTimeToPerf(S.base + t); }   // wall time frame t is due on glass (as the late-frame test)
+function lipCut() {
+  const on = Q.get('lipcut') === '1' || (Q.get('lipcut') !== '0' && !!(S.cfg && S.cfg.lip_cut === true));
+  if (!on || S.drawnT === null || S.base === null || !S.direct || !D.play) return;
+  // the voice heard now = the frame on screen + the time since it was drawn + the video lag (the picture trails by vlag)
+  const fps = (S.cfg && S.cfg.fps) || 24, now = performance.now();
+  const t0 = S.drawnT + Math.max(1 / fps, (now - (S.lastDrawPerf || now) + (S.vlag || 0)) / 1000);
+  const t1 = Math.max(t0, (S.tapEnd || 0) / SR);
+  // ref_ms: how long after this message the frame t1 may still leave the renderer in time = the time to its slot minus
+  // what a frame's trip takes once its audio is in (the measured need, less the renderer's 100 ms lookahead)
+  const need = (D.need && D.need.length >= 12) ? pct(D.need.slice(-120), 0.5) : 300;
+  const ref_ms = Math.round(slotPerf(t1) + (S.vlag || 0) - now - Math.max(0, need - 100));
+  sendCtl({type: 'lipcut', t0, t1, ref_t: t1, ref_ms, d_ms: Math.round(D.play.delayMs() + (S.vlag || 0))});
+  D.lipcuts = (D.lipcuts || 0) + 1;
+}
 
 // ---- mute. S.micMuted: the user's microphone. The mic track is switched off (every consumer of S.stream - the vendor's gate, the local
 // level meter / turn-taking, the server's ASR uplink, the recording - then hears digital silence), the gate worklet freezes its echo
@@ -941,15 +998,33 @@ function echoOfAvatar(text) {
 // hybrid (latency first): do_action's named move, or a description the page library fully reads, plays
 // from the engine at once (source voice: IntentDedupe drops what a fast matcher already started for this utterance and lets
 // a refinement replace it) -> {ran, dup, reason, did} | null (nothing read: the voice tools go on to the planner)
+// the commands a matcher / the library must not play because they name a style the library has no routine for
+// ("do the bhangra", "walk like a penguin": app/moves.js matcherDefer) -> his whole words go to the planner; ?unkstyle=0 = off
+function libDefer(cmds) {
+  try { return window.AvatarMovesLib && AvatarMovesLib.matcherDefer && intentAct() ? AvatarMovesLib.matcherDefer(cmds) : []; } catch (e) { return []; }
+}
+function wordsDefer(text) {   // his words (or the call's description) parse to a move the library would play as the generic one
+  try { if (!text || !window.Intent || !window.INTENT_RULES || Q.get('intent') === '0') return false; } catch (e) { return false; }
+  const k = intentCharKey() + '|' + text;   // the hub sends one intent per part of the same words: read them once (~0.5 ms)
+  if (D.wordsDefer && D.wordsDefer[0] === k) return D.wordsDefer[1];
+  let r = false; try { r = libDefer(pageMatcherNow().parse(String(text), {final: true, nowMs: performance.now()}).map(h => h.cmd)).length > 0; } catch (e) { r = false; }
+  D.wordsDefer = [k, r]; return r;
+}
 function voiceLibrary(desc, move, info) {
   let cmds = [];
-  if (move && move.name && intentAct()) { const c = actToolCommand('move', move); if (c) cmds = [c]; }
+  if (move && move.name && intentAct()) {
+    const c = actToolCommand('move', move); if (c) cmds = [c];
+    // the named move with a style it has no routine for, or a description naming one ("do a Charleston move" with
+    // move {name: dance}): the planner (the voice tools read this reason as an unknown move)
+    if (c && (libDefer([c]).length || (!c.style && wordsDefer(desc)))) { D.cmds.push({cmd: c, source: 'voice', t: Math.round(performance.now()), deferred: 'unknown style'}); return {ran: 0, dup: 0, reason: `I don't know the move "${String(c.style || desc || '').slice(0, 40)}" ${c.name} (no routine of that name): the planner plans it`, did: ''}; }
+  }
   else if (window.Intent && window.INTENT_RULES && Q.get('intent') !== '0') {
     const M = pageMatcherNow(), text = String(desc || '');
     const hits = M.parse(text, {final: true, nowMs: performance.now()});
     if (!hits.length || (M.understood && !M.understood(text))) return null;
     cmds = hits.map(h => h.cmd);
     if (!intentAct() && cmds.some(c => !/^(gesture|pose|expression|look|release)$/.test(c.action || ''))) return null;   // seated: the planner
+    if (libDefer(cmds).length) return null;   // a part names a dance / manner with no routine: the planner, whole
   }
   if (!cmds.length) return null;
   let ran = 0, dup = 0, reason = ''; const did = [];
@@ -976,6 +1051,7 @@ function pageMatch(text) {
   if (echoOfAvatar(text)) return;
   const hits0 = D.pageMatcher.parse(String(text || ''), {final: true, nowMs: performance.now()});
   if (hits0.length && D.pageMatcher.understood && !D.pageMatcher.understood(String(text || ''))) return;   // the voice model's
+  if (libDefer(hits0.map(h => h.cmd)).length) { D.cmds.push({source: 'caption', t: Math.round(performance.now()), deferred: 'unknown style', text: String(text || '').slice(0, 120)}); return; }   // the planner's
   for (const h of hits0) {
     D.pageMatcher.commit(h, performance.now());
     runCommand(h.cmd, 'caption', {text, rule: h.rule});
@@ -1038,6 +1114,7 @@ function runCommand(cmd, source, info) {
       if (source !== 'caption' && res && typeof res === 'object' && res.ok) D.matcherRes = {res, t: performance.now(), action: cmd.action}; };
     D.perf.gate(go, source + ' ' + cmd.action);
     if (ran) return res;
+    try { const eg = D.motion.engine; if (eg && eg.camPrime) eg.camPrime(cmd, 6); } catch (e) {}   // widen before the held move starts (?camdir=0 = off)
     if (D.alog) D.lastCmdRes = {ok: true, pending: true};
     return {ok: true, pending: true, did: 'starting it as you speak'};
   }
@@ -1145,7 +1222,10 @@ function startMotion() {
         const h = AvatarReactFeat.packHuman(rt - (performance.now() - c.t) / 1000, c.motion, c.mask);
         S.upQ.push(h); D.rx.h++; D.rx.hBytes += h.length;
       }
-    } else if (UPW.rigbin) S.upQ.push(rigMsg(rt, a)); else sendCtl({type: 'rig', t: rt, a});
+    } else {
+      const live = reflexLive(names, rt, !!(av.voiced || (v && v.speaking())));   // L10
+      if (UPW.rigbin) S.upQ.push(rigMsg(rt, a, live)); else sendCtl(live ? {type: 'rig', t: rt, a, live} : {type: 'rig', t: rt, a});
+    }
   }, 33);
 }
 
@@ -1723,6 +1803,7 @@ function onVideo(m) {
   const flags = m[1], fn = dv.getUint32(4, true), t = dv.getFloat64(8, true);
   const data = m.subarray(16);
   S.st.framesIn++;
+  if (flags & 4) (S.replT || (S.replT = new Set())).add(Math.round(t * 1e6));   // a replacement frame
   if (flags & 2) {   // JPEG
     createImageBitmap(new Blob([data], {type: 'image/jpeg'})).then(bmp => { S.decOut++; addFrame(t, bmp); }, () => S.st.decErr++);
     return;
@@ -1739,21 +1820,25 @@ function onVideo(m) {
 }
 
 function addFrame(t, bmp) {
-  if (S.direct && D.play && D.play.startCt !== null) {
+  const repl = !!(S.replT && S.replT.size && S.replT.delete(Math.round(t * 1e6)));   // not a round-trip sample
+  if (repl) D.lipcutIn = (D.lipcutIn || 0) + 1;
+  if (!repl && S.direct && D.play && D.play.startCt !== null) {
     const heardUndelayed = audioTimeToPerf(D.play.startCt + t), nowp = performance.now();
     const need = nowp - heardUndelayed + VSYNC / 2;
     D.play.setNeed(need); D.need.push(need);
     D.rtt.push(nowp - (heardUndelayed - ((S.ctx.outputLatency || 0) * 1000)));
     if (D.rtt.length > 600) { D.rtt.splice(0, 300); D.need.splice(0, 300); }
-    vlagUpdate(need - D.play.delayMs());
+    vlagUpdate(need - (D.play.catchup ? D.play.delayAtMs(t) : D.play.delayMs()));
   }
   // late = its slot (audio heard + the video lag) has passed: drop it (lips must not trail more than the lag), unless
   // nothing has been drawn for 200 ms (overload) — then show it, so the picture stays alive
   const fpsNow = (S.cfg && S.cfg.fps) || 24;
   const lateMs = S.direct ? (performance.now() - (S.lastDrawPerf || 0) > 200 ? 600 : 1000 / fpsNow) : 1000 / 48;
   if (S.base !== null && (audioTimeToPerf(S.base + t) + S.vlag < performance.now() - lateMs || (S.direct && S.drawnT !== null && t <= S.drawnT))) {
-    S.st.late++; bmp.close(); return;
+    if (!repl) S.st.late++; else D.lipcutLate = (D.lipcutLate || 0) + 1;
+    bmp.close(); return;
   }
+  if (repl) D.lipcutUsed = (D.lipcutUsed || 0) + 1;
   let i = S.frames.length;
   while (i > 0 && S.frames[i - 1].t > t) i--;
   S.frames.splice(i, 0, {t, bmp});
@@ -1790,6 +1875,8 @@ function audioTimeToPerf(at) {
 
 function tick(now) {
   requestAnimationFrame(tick);
+  if (S.pRaf) S.pRafMax = Math.max(S.pRafMax || 0, now - S.pRaf);   // the longest rAF gap (main-thread stall)
+  S.pRaf = now;
   if (!S.live || S.base === null || !S.frames.length) return;
   const visible = performance.now() + VSYNC;      // what we draw now is on glass about one refresh later
   const half = 500 / ((S.cfg && S.cfg.fps) || 24);
@@ -1797,10 +1884,11 @@ function tick(now) {
   for (let i = 0; i < S.frames.length; i++) { if (audioTimeToPerf(S.base + S.frames[i].t) + S.vlag <= visible + half) k = i; else break; }
   if (k < 0) return;
   const f = S.frames[k];
-  for (const o of S.frames.splice(0, k)) { if (o.t !== S.drawnT) S.st.dropped++; o.bmp.close(); }
+  for (const o of S.frames.splice(0, k)) { if (o.t !== S.drawnT && o.t !== f.t) S.st.dropped++; o.bmp.close(); }   // a replaced frame is not a drop
   if (f.t !== S.drawnT) {
     if (cv.width !== f.bmp.width || cv.height !== f.bmp.height) { cv.width = f.bmp.width; cv.height = f.bmp.height; }
     g2.drawImage(f.bmp, 0, 0);
+    if (S.lastDrawPerf && S.stage === 'live') { S.pIv.push(pn - S.lastDrawPerf); if (S.pIv.length > 400) S.pIv.splice(0, 200); }   // draw intervals
     S.drawnT = f.t; S.drawn++; S.lastDrawPerf = performance.now();
     if (D.rdbg) D.rdbg.shown(f.t);   // the timeline t of the frame on screen (lip rows are matched to it)
     S.shownTimes.push(visible);
@@ -1939,6 +2027,9 @@ function onJSON(j) {
       if (j.cmd && plannerOn() && D.vt && D.vt.whatIf && D.vt.whatIf(String(j.text || ''))) { D.cmds.push({cmd: j.cmd, source: j.source || 'matcher', t: Math.round(performance.now()), skipped: 'what-if', text: j.text}); break; }
       if (j.cmd && Q.get('intent') !== '0') {
         if (echoOfAvatar(j.text)) D.cmds.push({cmd: j.cmd, source: 'matcher', t: Math.round(performance.now()), echo: true, text: j.text});
+        // one part of his words names a style the library has no routine for: none of them is played by the
+        // matcher (the voice model's call takes the whole request to the planner)
+        else if (libDefer([j.cmd]).length || wordsDefer(j.text)) D.cmds.push({cmd: j.cmd, source: 'matcher', t: Math.round(performance.now()), deferred: 'unknown style', text: j.text});
         else {
           // a refinement ("point at me" -> "... with your left paw"): release the parts only the earlier command drove
           const old = j.replaces && Array.isArray(j.replaces.parts) ? j.replaces.parts : [];
@@ -1982,7 +2073,9 @@ function onTurn(j) {
 }
 
 function applyConfig(c) {
+  const gpu0 = S.cfg && S.cfg.gpu;                  // renderer host changed (bridge -> cloud): re-measure the round trip
   S.cfg = Object.assign(S.cfg || {}, c);
+  if (gpu0 && c.gpu && c.gpu !== gpu0 && D.play && D.play.resetNeed && Q.get('rttreset') !== '0') D.play.resetNeed();
   if (c.video === true) S.videoLost = false;       // stall watchdog: a (re-)attached render link
   // motion: the character's body + scene for the move engine (absent = the older characters: engine off)
   if (D.motion && D.motion.setProps && 'character' in c) { try { D.motion.setProps(c.props || null, c.body || null, c.character); D.propsFor = c.character; } catch (e) { console.warn('setProps', e); } }
@@ -1990,7 +2083,14 @@ function applyConfig(c) {
   if (window.IntentDedupe && IntentDedupe.setBodyKeys) IntentDedupe.setBodyKeys(Q.get('dupparts') !== '0');   // dedupe on body parts, whoever named them
   if ('character' in c && window.IntentDedupe && IntentDedupe.setScene) { try { IntentDedupe.setScene(c.props || null); } catch (e) {} }   // B5: names → the scene's ids
   if (c.delay_ms && S.base === null) S.D = c.delay_ms / 1000;
-  if (c.width && c.height && (cv.width !== c.width || cv.height !== c.height)) { cv.width = c.width; cv.height = c.height; }
+  if (c.width && c.height && (cv.width !== c.width || cv.height !== c.height)) {
+    // a size change (bridge -> cloud, Muse <-> Juno) keeps the last picture, scaled, until the new stream's first
+    // keyframe is drawn -- resizing a canvas clears it (a 1.4 s black flash at the swap). ?keepframe=0 = the old clear.
+    let old = null;
+    if (Q.get('keepframe') !== '0' && cv.width && cv.height) { try { old = document.createElement('canvas'); old.width = cv.width; old.height = cv.height; old.getContext('2d').drawImage(cv, 0, 0); } catch (e) { old = null; } }
+    cv.width = c.width; cv.height = c.height;
+    if (old) { try { cv.getContext('2d').drawImage(old, 0, 0, cv.width, cv.height); } catch (e) {} }
+  }
 }
 
 function onStatus(j) {
@@ -2039,7 +2139,10 @@ async function statsLoop(my) {
       S.D += 0.05; S.base += 0.05; S.st.dDelta += 50; S.node.port.postMessage({t: 'base', base: S.base}); S.underTimes = [];
     }
     const w = S.wst || {};
-    const msg = {type: 'stats', fps, late: S.st.late, dropped: S.st.dropped, decode_errors: S.st.decErr, keyframe_requests: S.st.keyReq,
+    const pv = S.pIv.splice(0), per = 1000 / ((S.cfg && S.cfg.fps) || 24);
+    const pace = pv.length ? {p50: r1(pct(pv, .5)), p95: r1(pct(pv, .95)), max: r1(Math.max(...pv)), hitch: pv.filter(x => x > 1.5 * per + 4).length, n: pv.length, raf_max: r1(S.pRafMax || 0)} : null;
+    S.pRafMax = 0;
+    const msg = {type: 'stats', fps, pace, late: S.st.late, dropped: S.st.dropped, decode_errors: S.st.decErr, keyframe_requests: S.st.keyReq,
       frames_in: S.st.framesIn, poll_errors: S.st.pollErr, up_errors: S.st.upErr, skipped_batches: S.st.skippedSeq,
       sync_ms: sy.length ? {p50: r1(pct(sy, .5)), mean: r1(sy.reduce((a, b) => a + b, 0) / sy.length), abs_p95: r1(pct(sy.map(Math.abs), .95)), n: sy.length} : null,
       poll_rtt_ms: rt.length ? {p50: r1(pct(rt, .5)), p95: r1(pct(rt, .95)), n: rt.length} : null,
@@ -2054,7 +2157,9 @@ async function statsLoop(my) {
       const ps = D.play ? D.play.stats() : {};
       msg.voice = {mode: D.mode, ...ps, video_rtt_ms: D.rtt.length ? {p50: r1(pct(D.rtt.slice(-200), .5)), p90: r1(pct(D.rtt.slice(-200), .9)), n: D.rtt.length} : null,
         need_ms: D.need.length ? {p50: r1(pct(D.need.slice(-200), .5)), p90: r1(pct(D.need.slice(-200), .9))} : null,
-        video_lag_ms: {now: Math.round(S.vlag), max: Math.round(S.vlMax), ups: S.vlUps}};
+        video_lag_ms: {now: Math.round(S.vlag), max: Math.round(S.vlMax), ups: S.vlUps},
+        pcm_player: (D.voice && D.voice.pcmStats && D.voice.pcmStats()) || undefined,   // Gemini playback stats
+        tt: D.voice && D.voice.turnTaking ? D.voice.turnTaking() : undefined};   // turn-taking counters (half-turn drops, interrupts, replies to 1-2 words)
       msg.delay_ms = ps.delay_ms; msg.audio_buf_ms = null;
     }
     sendCtl(msg);
@@ -2372,6 +2477,7 @@ D.vt = window.AvatarVoiceTools ? AvatarVoiceTools.createVoiceTools({
   reactMode: () => (D.unified ? 'unified' : D.learned ? 'learned' : 'rules'), character: () => (S.cfg && S.cfg.character) || sel,
   thinker: () => D.think,
   moveSync: () => Q.get('movesync') !== '0' && !(S.cfg && S.cfg.move_sync === false),
+  claimAccept: Q.get('claimaccept') !== '0',                                           // "I can give that a try!" + no action = a claim (voicetools claimsMove)
   onTv: (name, args) => teachTv(name, args),                                           // teach: walk to the TV / home
   objectPlans: () => Q.get('objplan') !== '0',                                         // tricks with things -> the planner (?objplan=0 = the old refusal)
   absentThings: () => Q.get('absent') !== '0',                                         // a thing not in the scene is refused, never mimed (?absent=0 = off)
@@ -2522,18 +2628,36 @@ if (Q.get('auto') === '1') addEventListener('load', () => setTimeout(() => $('go
 // bookkeeping and face parts, drops its arm / head / torso dials) and widens the camera for clips that raise the hands.
 // Only when the renderer's ready advertised "motion2" (S.cfg.motion2) and the character is juno / junor.
 window.AvatarMotion2 = (() => {
-  const M2 = {on: Q.get('motion2') !== '0', key: '', at: 0, sent: 0, clips: 0};
-  const avail = () => !!(S.cfg && S.cfg.motion2 && S.cfg.motion2.available && /^juno/.test(String(S.cfg.character || '')));
+  const M2 = {on: Q.get('motion2') !== '0', key: '', at: 0, sent: 0, clips: 0, ch: null};
+  // a DIAL character whose renderer advertises an opt-in layer (Muse) runs it only with ?motion2=1 (or the rig
+  // panel's switch): its default stays today's motion. Juno keeps her default (on unless ?motion2=0).
+  const optin = () => !!(S.cfg && S.cfg.motion2 && S.cfg.motion2.optin);
+  const avail = () => !!(S.cfg && S.cfg.motion2 && S.cfg.motion2.available && (/^juno/.test(String(S.cfg.character || '')) || optin()));
+  function perChar() {
+    const ch = S.cfg && S.cfg.character, oi = optin();
+    // the renderer's motion2 info can arrive AFTER the character name (or still be the previous character's on a
+    // switch): re-pick the default whenever the opt-in flag changes too, or Muse came up with the layer ON by default
+    if (ch && (ch !== M2.ch || oi !== M2.oi)) { M2.ch = ch; M2.oi = oi; M2.on = oi ? Q.get('motion2') === '1' : Q.get('motion2') !== '0'; }
+  }
   function norm(x) { return String(x || '').toLowerCase().replace(/[\s_-]+/g, ' ').trim(); }
   function find(name) {
     const L = (S.cfg && S.cfg.motion2 && S.cfg.motion2.clips) || [], n = norm(name);
     if (!n) return null;
     return L.find(c => norm(c.slug) === n) || L.find(c => (c.aliases || []).some(a => norm(a) === n)) || null;
   }
+  // on a character that HOLDS things (Muse: chalk, props, the board), a library clip never takes an arm the page has
+  // given to a prop, the board or a whole-body move — the page's own gesture plays instead
+  function armsHeld() {
+    if (!optin()) return false;
+    try { const g = D.motion && D.motion.gesture ? D.motion.gesture() : null, w = g && g.why || {};
+      const own = x => !!x && !['gesture', 'cmd', 'think', 'fidget', 'off', 'auto', 'life', 'listen', 'reflex', 'feeling'].includes(x);
+      return own(w.l) || own(w.r); } catch (e) { return true; }
+  }
   function hook(name, G) {
+    perChar();
     if (!avail() || !M2.on) return null;
     const c = find(name);
-    if (!c) return null;
+    if (!c || armsHeld()) return null;
     // the rig's side 'l' = SCREEN-left = her anatomical RIGHT; a clip is authored with c.hand ('right' | 'left' | 'both' | 'none')
     const want = G && G.side === 'r' ? 'left' : 'right';
     const mirror = (c.hand === 'right' || c.hand === 'left') && c.hand !== want;
@@ -2541,18 +2665,19 @@ window.AvatarMotion2 = (() => {
     sendCtl({type: 'clip', slug: c.slug, mirror});
     M2.clips++;
     const dur = +c.duration || +c.dur_s || 2.5;
-    if (c.wide !== false) {
+    if (c.wide !== false && !optin()) {   // Muse is framed full-body already
       const E = D.motion && D.motion.engine && D.motion.engine.E;
       if (E) E.m2WideUntil = Math.max(E.m2WideUntil || 0, Date.now() / 1000 + dur + 0.6);
     }
     return {slug: c.slug, dur, owns, mirror};
   }
-  function install() { if (D.motion && D.motion.setClipHook) D.motion.setClipHook(hook, n => avail() && M2.on && !!find(n)); }
+  function install() { if (D.motion && D.motion.setClipHook) D.motion.setClipHook(hook, n => { perChar(); return avail() && M2.on && !!find(n) && !armsHeld(); }); }
   // perform_action(description): only a description that IS a library action (its slug or an alias, after the polite
   // wrapper words) skips the planner; anything with more in it (a side, a count, a style, an object) plans as before
   const WRAP = /^(please |can you |could you |would you |now |just |ok |okay )+|( please| at me| to me| for me| again| now| for us)+$/g;
   function planClip(desc) {
-    if (!avail() || !M2.on) return null;
+    perChar();
+    if (!avail() || !M2.on || armsHeld()) return null;
     let n = norm(desc).replace(/[.!?,]/g, ''), side = null;
     // "... with your right hand": her ANATOMICAL side -> the rig's side ('l' = screen-left = her right)
     const sm = n.match(/\s*\b(?:with |using )?(?:your |the )?(left|right)(?: hand| arm)?\b/);
@@ -2564,18 +2689,23 @@ window.AvatarMotion2 = (() => {
   // the medium home framing (moves.js E.m2Mid) while the layer is on: ?m2frame=close keeps the old close-up
   const MID = Q.get('m2frame') === 'close' ? null : {cam_zoom: +(Q.get('m2zoom') || -0.47), dy: +(Q.get('m2dy') || 0.19), half_h: 0.35, half_w: 0.6,
     clip: {cam_zoom: +(Q.get('m2czoom') || -0.25), dy: +(Q.get('m2cdy') || 0.3), half_h: 0.6, half_w: 1.0}};   // a playing clip: head to knees
-  function frame() { const E = D.motion && D.motion.engine && D.motion.engine.E; if (E) E.m2Mid = avail() && M2.on ? MID : null; }
+  function frame() { const E = D.motion && D.motion.engine && D.motion.engine.E; if (E) E.m2Mid = avail() && M2.on && !optin() ? MID : null; }
   function tick(v) {
+    perChar();
     frame();
     if (!avail()) return;
     let busy = false;
     try { const g = D.motion && D.motion.gesture ? D.motion.gesture() : null, w = g && g.why || {};
-      busy = ['body', 'whole-body', 'turned', 'activity'].includes(w.l) && ['body', 'whole-body', 'turned', 'activity'].includes(w.r); } catch (e) {}
+      busy = ['body', 'whole-body', 'turned', 'activity'].includes(w.l) && ['body', 'whole-body', 'turned', 'activity'].includes(w.r);
+      // a dial character's hand lands on a target the page aimed (the board, a prop, a pointed spot) only if its
+      // body holds still: any aimed move on either arm keeps the layer off the torso / head too
+      const aimed = x => ['body', 'whole-body', 'turned', 'activity', 'job', 'engine', 'kf', 'program'].includes(x);
+      if (optin() && (aimed(w.l) || aimed(w.r))) busy = true; } catch (e) {}
     const st = {on: M2.on, partner_speaking: !!(v && v.listening && v.listening()), body_busy: busy};
     const key = JSON.stringify(st) + S.cfg.character, now = performance.now();
     if ((key !== M2.key && now - M2.at >= 250) || now - M2.at >= 1000) { M2.key = key; M2.at = now; M2.sent++; sendCtl(Object.assign({type: 'motion2'}, st)); }
   }
-  function set(on) { M2.on = !!on; M2.at = 0; return M2.on; }
+  function set(on) { perChar(); M2.on = !!on; M2.at = 0; return M2.on; }
   return {install, tick, set, get: () => M2.on, avail, find, planClip, state: () => Object.assign({avail: avail()}, M2),
     ctl: {get: () => (avail() ? (M2.on ? 'new' : 'classic') : null), set: x => set(x === 'new' || x === true || x === 1)}};
 })();

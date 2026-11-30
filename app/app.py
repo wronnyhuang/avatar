@@ -35,6 +35,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _SCENE_CACHE: dict = {}
 
 
+def bc_min_fps(cfg: dict) -> float:
+    """config bridge.min_fps (default 18; 0 = no slow-bridge guard)."""
+    try:
+        return float((cfg.get("bridge") or {}).get("min_fps", 18) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 MESH_CHARS = ("junor",)      # characters drawn by the mesh renderer (renderer/mesh, assets in renderer/humans/<c>/)
 
 
@@ -100,7 +108,7 @@ def char_scene(character: str) -> dict:
     out: dict = {}
     base = os.path.join(os.path.dirname(HERE), "renderer", "animals")
     if character in MESH_CHARS:
-        _SCENE_CACHE[character] = out = _mesh_files(os.path.join(os.path.dirname(HERE), "renderer"), character)
+        _SCENE_CACHE[character] = out = _render_camera({}, character, _mesh_files(os.path.join(os.path.dirname(HERE), "renderer"), character))
         return out
     for key in ("body", "props"):
         fp = os.path.join(base, f"{character}.{key}.json")
@@ -110,7 +118,7 @@ def char_scene(character: str) -> dict:
                     out[key] = scene_present(json.load(f))
             except (OSError, ValueError):
                 pass
-    out = _wear_override(base, character, out)
+    out = _render_camera({}, character, _wear_override(base, character, out))   # + body.render_camera
     _SCENE_CACHE[character] = out
     return out
 sys.path.insert(0, HERE)
@@ -191,6 +199,10 @@ DEFAULTS = {
               "gpu_lock": None, "eta_s": None, "force_stub": False, "stub_args": []},
     "voice_default": "direct",      # 'direct' = the page's own WebRTC session to OpenAI; 'hub' = vendor.py bridge
     "playback_hold_ms": 150,        # reorder window for the page's playback-audio ('P') chunks
+    "gop_s": 8.0,                   # seconds between periodic IDRs, sent to the renderer at start (it
+                                    # defaulted to 2: every IDR is ~6x a P frame and softens the face for ~3 frames; recovery
+                                    # never waits for it -- the page, the skip-to-live and the stall watchdog request one).
+                                    # 2 = the old cadence; null = the renderer's own default (2)
     # extra browser origins allowed to call this server's API across origins (CORS), e.g. a page served from another
     # host or a reverse proxy. Empty = same-origin only (the page this server serves).
     "allowed_origins": [],
@@ -233,6 +245,29 @@ def load_rig_params(cfg: dict) -> list[str]:
 # <c>.props.json next to the character's shader, in the first render root that has the shader; a key is absent when
 # its file is (the 11 older characters have neither). Read per config message: two small files, edits apply live.
 def load_char_files(cfg: dict, character: str) -> dict:
+    return _render_camera(cfg, character, _load_char_files(cfg, character))
+
+
+def _render_camera(cfg: dict, character: str, out: dict) -> dict:
+    """the renderer's camera (animals/<c>.json camera + ground_y) rides on config.body as render_camera, so
+    the page's framing director (moves.js camDirect) projects through the same camera the renderer draws with."""
+    if not isinstance(out.get("body"), dict):
+        return out
+    for root in ((cfg.get("local") or {}).get("render_root") or "", os.path.join(os.path.dirname(HERE), "renderer")):
+        p = os.path.join(root, "animals", character + ".json") if root else ""
+        if p and os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    a = json.load(f)
+                gy = (a.get("set_params") or {}).get("ground_y", a.get("ground_y"))
+                out["body"] = dict(out["body"], render_camera={"camera": a.get("camera"), "ground_y": gy})
+            except (OSError, ValueError):
+                pass
+            break
+    return out
+
+
+def _load_char_files(cfg: dict, character: str) -> dict:
     roots = [(cfg.get("local") or {}).get("render_root") or "", os.path.join(os.path.dirname(HERE), "renderer")]
     for root in roots:
         d = os.path.join(root, "animals") if root else ""
@@ -643,7 +678,8 @@ class RenderLink:
                         continue
                     elif t == "stats":
                         self.last_stats = m
-                    elif t == "error" and not rigdbg_unsupported_error(m) and not m2_error(m):   # / : answers to
+                    elif t == "error" and not rigdbg_unsupported_error(m) and not m2_error(m) \
+                            and "lipcut" not in str(m.get("message", "")):   # / / answers to
                         self.err = str(m.get("message", "render error"))[:300]   # 'rigdbg' is not a link error
                     self.hub.on_render_json(self, m)
                 elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE):
@@ -811,6 +847,7 @@ class Session:
                 # design note: lips stay synced with the voice -- the page may show frames at most this much behind
                 # the voice (beyond it the late-frame rule drops them); delay_max_ms is what absorbs a slow link.
                 "video_lag_max_ms": int(self.cfg.get("video_lag_max_ms", 120)),
+                "lip_cut": self.cfg.get("lip_cut") is True,       # lips: a cut-off reply closes the mouth (default off)
                 "react_mode": (self.cfg.get("react") or {}).get("mode", "rules"),
                 "motion2": r.get("motion2") if self.m2_allowed() else None,   # the renderer's real-human body layer (juno / junor) + its clip list; config "motion2": false = kill switch
                 "planner": bool(self.planner) and bool(getattr(getattr(self.hub, "planner", None), "enabled", True)),  # page switch AND hub planner
@@ -857,12 +894,17 @@ class Session:
         hub, cfg = self.hub, self.cfg
         bs = hub.box.status()
         self.status("warming", "starting the render box", bs.get("eta_s"), bs)
-        await hub.box.ensure_up()
+        await hub.box.ensure_up((self.character, f"{self.w}x{self.h}") if self.w and self.h else None)
         box_t0 = time.monotonic()
         try:
-            ep = await hub.box.wait_ready(cfg["box_ready_timeout_s"], on_progress=lambda s: self._box_progress(s))
-            self.status("warming", f"loading {CHARACTERS[self.character][0]}", hub.char_eta())
-            self.link = await hub.attach_render(self, ep)
+            want_wh = (self.w, self.h)
+            if await self._bridge_up():                  # the hub's own GPU draws while the cloud box boots
+                self.bridge_wait = True
+                self.tasks.append(asyncio.create_task(self._bridge_to_cloud(*want_wh)))
+            else:
+                ep = await hub.box.wait_ready(cfg["box_ready_timeout_s"], on_progress=lambda s: self._box_progress(s))
+                self.status("warming", f"loading {CHARACTERS[self.character][0]}", hub.char_eta())
+                self.link = await hub.attach_render(self, ep)
             self.video_ok = True
             self.attach_at = time.monotonic()
             self.rigdbg_push()                           # the panel opened before the renderer was ready
@@ -971,9 +1013,186 @@ class Session:
             log(f"session {self.sid[:6]} ending: {reason}")
             self.ended.set()
 
+    # ------------------------------------------------------------------ hub bridge while the cloud box boots
+    # config "bridge": {"enabled": false (default), "size": [480, 270], "yield_url": "http://127.0.0.1:10232/health",
+    #                   "gpu_lock": "", "start_timeout_s": 60, "max_s": 0 (0 = until the cloud box is up),
+    #                   "local": {overrides of cfg.local for the bridge child}, "test_any_box": false (tests: bridge a
+    #                   local box too)}. Only for a cloud box that is not running yet, only when the
+    # hub link's own service is idle (no session, its renderer stopped); it yields the moment that service starts.
+    async def _bridge_free(self) -> bool:
+        url = (self.cfg.get("bridge") or {}).get("yield_url", "http://127.0.0.1:10232/health")
+        if not url:
+            return True
+        try:
+            async with self.hub.http.get(url, timeout=aiohttp.ClientTimeout(total=2)) as r:
+                j = await r.json(content_type=None)
+            return bool(j.get("ok")) and not j.get("session") and j.get("box") in ("stopped", None)
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _bridge_stop(self, why: str) -> None:
+        b, self.bridge = getattr(self, "bridge", None), None
+        if not b:
+            return
+        lp, link = b
+        if self.link is link:
+            self.link = None
+            self.video_ok = False
+        if self.hub.link is link:
+            self.hub.link = None
+        try:
+            await link.close()
+        except Exception:  # noqa: BLE001
+            pass
+        await lp.stop()
+        self.m["bridge_s"] = round(time.monotonic() - self.bridge_t0, 1)
+        log(f"session {self.sid[:6]} bridge off: {why} (after {self.m['bridge_s']} s)")
+
+    async def _bridge_up(self) -> bool:
+        from providers import LocalProvider  # noqa: PLC0415
+        hub, bc = self.hub, (self.cfg.get("bridge") or {})
+        if not bc.get("enabled") or (hub.box.provider_name == "local" and not bc.get("test_any_box")) \
+                or hub.box.status().get("state") == "running":
+            return False
+        if not await self._bridge_free():
+            log(f"session {self.sid[:6]} bridge skipped: the hub GPU is in use")
+            return False
+        t0 = self.bridge_t0 = time.monotonic()
+        lcfg = dict(self.cfg.get("local") or {})
+        lcfg.update(log_dir=DATA, gpu_lock=bc.get("gpu_lock") or lcfg.get("gpu_lock"), gpu_lock_wait_s=int(bc.get("gpu_lock_wait_s", 5)))
+        lcfg.update(bc.get("local") or {})              # tests: {"force_stub": true} = the CPU stub renderer
+        lp = LocalProvider(lcfg, {}, log)
+        link = None
+        try:
+            self.status("warming", "drawing on the hub while the cloud GPU starts")
+            await lp.create_or_start()
+            while lp.status()["state"] == "starting" and time.monotonic() - t0 < float(bc.get("start_timeout_s", 60)):
+                await asyncio.sleep(0.25)
+            if lp.status()["state"] != "running":
+                raise RuntimeError(lp.status().get("detail") or "hub renderer did not start")
+            w, h = (bc.get("size") or [480, 270])[:2]
+            link = RenderLink(hub, lp.endpoint())
+            await link.connect()
+            await link.start(hub.render_params(self.character, int(w), int(h), self.codec),
+                             float(bc.get("start_timeout_s", 60)))
+        except Exception as e:  # noqa: BLE001
+            log(f"session {self.sid[:6]} bridge failed: {scrub(str(e))[:160]}")
+            if link:
+                await link.close()
+            await lp.stop()
+            return False
+        async with hub.link_lock:
+            if hub.link and hub.link is not link:
+                await hub.link.close()
+            hub.link = link
+        self.link, self.bridge = link, (lp, link)
+        self.m["bridge_first_s"] = round(time.monotonic() - t0, 1)
+        log(f"session {self.sid[:6]} bridge on: {self.character} {w}x{h} from the hub GPU in {self.m['bridge_first_s']} s")
+        self.tasks.append(asyncio.create_task(self._bridge_watch()))
+        return True
+
+    async def _bridge_watch(self) -> None:
+        while getattr(self, "bridge", None) and not self.ended.is_set():
+            await asyncio.sleep(3)
+            mx = float((self.cfg.get("bridge") or {}).get("max_s") or 0)
+            why = ""
+            if getattr(self, "bridge", None) and mx and time.monotonic() - self.bridge_t0 > mx:
+                why = f"max_s {mx:.0f} s"
+            elif getattr(self, "bridge", None) and not await self._bridge_free():
+                why = "the hub link wants its GPU"
+            elif getattr(self, "bridge", None) and self._bridge_slow():
+                why = f"too slow on the hub GPU ({self.m.get('bridge_slow_fps')} fps < {bc_min_fps(self.cfg)})"
+            if why:
+                await self._bridge_stop(why)
+                self.send(self.config_msg(None))
+                if self.stage == "live":                 # say it: the picture waits for the cloud box (no frozen frame unexplained)
+                    self.status("live", f"{CHARACTERS[self.character][0]} is listening " +
+                                ("(the cloud GPU could not start; video unavailable)" if getattr(self, "cloud_failed", "")
+                                 else "(picture paused while the cloud GPU finishes starting)"))
+
+    def _bridge_slow(self) -> bool:
+        """the hub GPU cannot draw this character at the bridge size in time (a slideshow): measured, not
+        listed - the median of the render server's own fps over the last `slow_n` (5) fresh stats (one a second),
+        counted from `slow_grace_s` (8) after the bridge's first frame or its last character ready (a switch's compile
+        pause is not slowness).  Then the bridge stops and the page shows the honest warm-up line until the cloud box
+        takes over.  bridge.min_fps (18; 0 = off)."""
+        mn = bc_min_fps(self.cfg)
+        b = getattr(self, "bridge", None)
+        if not mn or not b:
+            return False
+        link, now = b[1], time.monotonic()
+        st = getattr(self, "_bslow", None)
+        key = id(link.ready_info)
+        if st is None or st["key"] != key:
+            st = self._bslow = {"key": key, "t0": now, "fps": [], "last": None}
+        grace = float((self.cfg.get("bridge") or {}).get("slow_grace_s", 8))
+        m = link.last_stats or {}
+        if not link.ready_evt.is_set() or now - st["t0"] < grace or m is st["last"] or not m:
+            return False
+        st["last"] = m
+        n = max(1, int((self.cfg.get("bridge") or {}).get("slow_n", 5)))
+        st["fps"] = (st["fps"] + [float(m.get("fps") or 0)])[-n:]
+        med = sorted(st["fps"])[len(st["fps"]) // 2]
+        if len(st["fps"]) >= n and med < mn:
+            self.m["bridge_slow_fps"] = round(med, 1)
+            return True
+        return False
+
+    async def _bridge_to_cloud(self, w: int, h: int) -> None:
+        """Wait for the cloud box, start the CURRENT character on it at the session's size, then swap links."""
+        hub, cfg = self.hub, self.cfg
+        try:
+            ep = await hub.box.wait_ready(cfg["box_ready_timeout_s"])
+            cl = RenderLink(hub, ep)
+            await cl.connect()
+            ch = self.character
+            await cl.start(hub.render_params(ch, w, h, self.codec), cfg["render_ready_timeout_s"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.bridge_wait = False
+            self.cloud_failed = scrub(str(e))[:120]
+            log(f"session {self.sid[:6]} cloud after bridge failed: {scrub(str(e))[:160]}")
+            if self.stage == "live" and not self.ended.is_set():   # honest: what he sees now and why
+                name = CHARACTERS[self.character][0]
+                self.status("live", f"{name} is listening (the cloud GPU could not start; " +
+                            ("showing the hub's lower-resolution picture)" if getattr(self, "bridge", None)
+                             else "video unavailable)"))
+            return
+        if self.ended.is_set():
+            await cl.close()
+            return
+        async with hub.link_lock:
+            if ch != self.character:                     # switched meanwhile: the cloud engine follows
+                await cl.switch(self.character, cfg["render_ready_timeout_s"])
+            b = getattr(self, "bridge", None)
+            self.bridge = None
+            self.bridge_wait = False
+            hub.link = cl
+            self.link = cl
+            self.video_ok = True
+            self.w = int((cl.ready_info or {}).get("width", w))
+            self.h = int((cl.ready_info or {}).get("height", h))
+            self.render_ready.append({**(cl.ready_info or {}), "after_bridge": True})
+            self.surfaces_attach()
+            self.send(self.config_msg(cl.ready_info))
+            cl.send_json({"type": "keyframe"})          # its first keyframe went by before the swap: the page needs one now
+            if self.stage == "live":
+                self.status("live", f"{CHARACTERS[self.character][0]} is listening")
+        if b:
+            try:
+                await b[1].close()
+            except Exception:  # noqa: BLE001
+                pass
+            await b[0].stop()
+            self.m["bridge_s"] = round(time.monotonic() - self.bridge_t0, 1)
+        log(f"session {self.sid[:6]} switched to the cloud box after the bridge ({self.m.get('bridge_s')} s on the hub)")
+
     async def _teardown(self) -> None:
         for t in self.tasks:
             t.cancel()
+        if getattr(self, "bridge", None):                # never leave the hub renderer running
+            await self._bridge_stop("session ended")
         sb, self.sb = self.sb, None
         if sb:
             await sb.hangup()            # the hub ends the vendor call itself (caps hold even if the page is gone)
@@ -1137,7 +1356,11 @@ class Session:
         except (TypeError, ValueError):
             pass
         if self.link and self.video_ok:
-            self.link.send_json({"type": "rig", "t": m.get("t"), "a": a})
+            live = m.get("live")                         # reflex columns the renderer takes live
+            if isinstance(live, list) and live and len(live) <= 512 and all(isinstance(i, int) for i in live):
+                self.link.send_json({"type": "rig", "t": m.get("t"), "a": a, "live": live})
+            else:
+                self.link.send_json({"type": "rig", "t": m.get("t"), "a": a})
 
     # -- rigdbg: the renderer's FINAL lip / hand values for the page's rig debug panel (renderer PROTOCOL-NOTES 15).
     # Off (the default): nothing is sent anywhere.  Nothing of it is recorded: the rows go to the page only.
@@ -1435,6 +1658,17 @@ class Session:
             self.m["keyframe_requests"] += 1
             if self.link and self.video_ok:
                 self.link.send_json({"type": "keyframe"})
+        elif t == "lipcut":                                        # a reply cut off -> the renderer
+            self.m["lipcuts"] = self.m.get("lipcuts", 0) + 1       # closes the muted frames' mouths
+            if self.link and self.video_ok:
+                try:
+                    lc = {"type": "lipcut", "t0": float(m["t0"]), "t1": float(m.get("t1", m["t0"])),
+                          "d_ms": float(m.get("d_ms") or 0.0)}
+                    if m.get("ref_ms") is not None:
+                        lc["ref_t"], lc["ref_ms"] = float(m.get("ref_t", lc["t1"])), float(m["ref_ms"])
+                    self.link.send_json(lc)
+                except (KeyError, TypeError, ValueError):
+                    pass
         elif t == "camera_frame":
             image = m.get("image")
             now = time.monotonic()
@@ -1473,7 +1707,8 @@ class Session:
                 self.tasks.append(asyncio.create_task(self._switch(ch)))
         elif t == "event":
             self.actions.append({"t": round(time.monotonic() - self.t_mono, 2), "event": str(m.get("name", ""))[:40],
-                                 "spoke": bool(m.get("respond"))})
+                                 "spoke": bool(m.get("respond")),
+                                 **({"why": str(m.get("why"))[:120]} if m.get("why") else {})})   # away_s / turn notes kept
         elif t == "hello":
             pass
         elif t == "react":
@@ -1832,6 +2067,8 @@ class Session:
         creates, restarts or terminates the box: a box that is not running is left alone."""
         if self._reattaching or self.ended.is_set() or self.stage != "live":
             return False
+        if getattr(self, "bridge_wait", False) or getattr(self, "cloud_failed", ""):   # still booting / failed
+            return False
         self._reattaching = True
         t0 = time.monotonic()
         ok, err = False, ""
@@ -1874,7 +2111,8 @@ class Session:
 
     def _maybe_note(self, key: str, age_s: float, what: str) -> None:
         c = self.sw
-        if age_s < c["note_s"] or key in self._stall_noted:
+        if age_s < c["note_s"] or key in self._stall_noted or getattr(self, "bridge_wait", False) \
+                or getattr(self, "cloud_failed", ""):    # a paused bridge / a cloud start already reported
             return
         self._stall_noted.add(key)
         n = sum(1 for e in self.stall_events if e.get("ev") == "reattach")
@@ -2150,6 +2388,8 @@ class Hub:
              "lookahead_ms": c["lookahead_ms"], "backend": c["backend"], "opts": {}}
         if "nvenc" in c:
             p["nvenc"] = bool(c["nvenc"])
+        if isinstance(c.get("gop_s"), (int, float)) and c["gop_s"] > 0:     # video (R2)
+            p["gop_s"] = float(c["gop_s"])
         if c.get("motion2_src") in ("mm", "flow", "hybrid"):     # the body layer's source (config switch, no rebuild)
             p["motion2_src"] = c["motion2_src"]
         if w and h:
@@ -2181,7 +2421,8 @@ class Hub:
     async def prewarm(self, character: str, quality: str, codec: str) -> None:
         """Page opened / picker moved: bring the box up and load the character before Start is pressed."""
         try:
-            await self.box.ensure_up()
+            w0, h0 = self.size_for(quality, character)
+            await self.box.ensure_up((character, f"{w0}x{h0}") if w0 and h0 else None)
             ep = await self.box.wait_ready(self.cfg["box_ready_timeout_s"])
             async with self.link_lock:
                 if self.session and self.session.stage != "ended":
@@ -2466,6 +2707,13 @@ def make_app(hub: Hub) -> web.Application:
             return web.json_response({"ok": False, "error": "no such session", "ended": True}, status=410)
         body = await req.read()
         s.m["ups"] += 1
+        if not await up_body(s, body):
+            return web.json_response({"ok": False, "error": "bad body"}, status=400)
+        return nocache(web.json_response({"ok": True, "stage": s.stage}))
+
+    async def up_body(s, body) -> bool:
+        """One upload batch ([len][msg]...): playback taps, mic, rig, control. From a lane (api_up) or, avlat L2, a
+        binary message on the push socket (api_ws). False = a malformed batch."""
         rx_ticks = [] if s.rx is not None else None
         try:
             for msg in wire.iter_msgs(body):
@@ -2504,19 +2752,20 @@ def make_app(hub: Hub) -> web.Application:
                 elif msg[0] == wire.R and len(msg) >= wire.R_HDR.size:
                     try:
                         t, a = wire.unpack_rig(msg)
+                        live = wire.unpack_rig_live(msg)          # L10
                     except (ValueError, struct_error):
                         continue
-                    s.on_rig({"t": t, "a": a})
+                    s.on_rig({"t": t, "a": a, "live": live} if live else {"t": t, "a": a})
                 elif msg[0] == wire.J:
                     try:
                         s.on_control(json.loads(msg[1:].decode()))
                     except ValueError:
                         pass
         except ValueError:
-            return web.json_response({"ok": False, "error": "bad body"}, status=400)
+            return False
         if rx_ticks:
             await s.react_forward(rx_ticks)
-        return nocache(web.json_response({"ok": True, "stage": s.stage}))
+        return True
 
     async def api_down(req: web.Request):
         if not authed(req):
@@ -2678,10 +2927,18 @@ def make_app(hub: Hub) -> web.Application:
         name, what, voice = CHARACTERS[s.character]
         hist = [h for h in (d.get("history") or []) if isinstance(h, dict) and h.get("role") in ("user", "assistant")
                 and isinstance(h.get("text"), str)][-20:] if isinstance(d.get("history"), list) else []
+        # a move style for Gemini (it always got "callfirst": tool call, then speech after the tool result).
+        # Opt-in: config gemini_move_style "parallel" (or page ?style=parallel) = speak 2-3 words first; default callfirst
+        style = d.get("style") if d.get("style") in rtc.MOVE_STYLES else str(hub.cfg.get("gemini_move_style") or "callfirst")
         t0 = time.monotonic()
         try:
             info = await gemini_live.mint(hub.http, mode, name, what, voice, s.character, hist,
-                                          planner=s.planner and d.get("planner") is not False)
+                                          planner=s.planner and d.get("planner") is not False,
+                                          style=style,
+                                          # craft lines (cfg gemini_craft, default off; page gcraft=0/1 overrides),
+                                          # NO_INTERRUPTION activity handling (opt-in: cfg gemini_no_interrupt / page gnoint=1)
+                                          craft=bool(d["craft"]) if isinstance(d.get("craft"), bool) else hub.cfg.get("gemini_craft") is True,
+                                          no_interrupt=bool(d["noint"]) if isinstance(d.get("noint"), bool) else hub.cfg.get("gemini_no_interrupt") is True)
         except rtc.MissingKey as e:
             s.errors.append(str(e))
             log(str(e))

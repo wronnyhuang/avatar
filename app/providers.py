@@ -229,8 +229,9 @@ class Box:
         self.st["state"] = "stopped"
         self.save()
 
-    async def ensure_up(self) -> dict:
+    async def ensure_up(self, want: tuple | None = None) -> dict:
         # single-flight: every caller (page prewarm, Start, a session re-dial) serializes here
+        # want = (character, "WxH") the caller is about to load (a hint for providers that prewarm; unused here)
         async with self._lock:
             s = self.status()
             if s["state"] in ("stopped", "error", "stopping"):

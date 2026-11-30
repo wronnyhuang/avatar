@@ -39,6 +39,9 @@
     // the hub at once; a lost render link is the hub's alone
     ladders: {static: [['keyframe', 0], ['hub', 2000]], video_lost: [['hub', 0]]},
     alert_ms: 10000,        // stall age at which the status line says so (the ladder has run by then)
+    // a live status the hub sends when it has no picture ON PURPOSE (the cloud link's hub bridge paused for
+    // the hub link / too slow, the cloud box failed): an expected wait, not a stall ('' = off: the old alert + hub step)
+    paused_re: 'picture paused|video unavailable',
     update_ms: 5000,
     hub_repeat_ms: 30000, hub_max: 3,
     budget_per_min: 10,
@@ -174,7 +177,7 @@
       }
       if (drewNow) W.firstPending = false;
       // expected waits
-      const wr = waitReason(x);
+      const wr = waitReason(x) || (C.paused_re && x.stage === 'live' && new RegExp(C.paused_re, 'i').test(x.detail || '') ? 'paused' : null);
       if (wr) {
         if (W.stall) closeStall(now, 'wait:' + wr);
         openWait(now, wr);

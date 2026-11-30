@@ -181,5 +181,16 @@ check('sigDiff', SW.sigDiff(new Uint8Array([1, 2]), new Uint8Array([1, 2])) === 
   check('recorded healthy timelines: ' + TL.length + ' sessions, ' + windows + ' windows of 2 s, 0 false stalls', falsePos === 0, falsePos);
 }
 
+// the hub's bridge paused on purpose (live, no video, 'picture paused ...'): a wait, no alert; paused_re '' = old
+{
+  const det = 'Muse is listening (picture paused while the cloud GPU finishes starting)';
+  const plan = t => (t >= 10 && t < 50 ? {detail: det, video: false, recv: false} : {});
+  const r = run(plan, 60);
+  check('bridge paused: no stall, no alert, no hub step', r.st.stalls === 0 && r.alerts.length === 0 && r.calls.length === 0, r.st);
+  check('bridge paused: wait recorded ~40 s', Math.abs((r.st.wait_ms.paused || 0) - 40000) <= 250, r.st.wait_ms);
+  const o = run(plan, 60, {paused_re: ''});
+  check('bridge paused, paused_re off: the old video_lost stall', o.st.stalls >= 1, o.st);
+}
+
 console.log(`\n${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);

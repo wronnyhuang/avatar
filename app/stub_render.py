@@ -460,6 +460,40 @@ class Session:
         async with self.send_lock:
             await self.ws.send_bytes(b)
 
+    # --net-ms / --net-jitter-ms / --net-spike-rate hold each video frame before it leaves (in order),
+    # a stand-in for the cloud link's longer, jittery video round trip (test fixture only; 0 = off, the default)
+    def _net_delay_s(self):
+        a = self.srv.args
+        rng = self.srv.net_rng
+        fps = (self.cfg or {}).get("fps") or 24
+        k = 0.92                                       # AR(1) per frame: a slowly wandering extra delay
+        self.net_x = k * getattr(self, "net_x", 0.0) + math.sqrt(1 - k * k) * rng.gauss(0.0, a.net_jitter_ms)
+        sp = getattr(self, "net_spike", 0.0) * math.exp(-1.0 / (fps * 0.6))
+        if a.net_spike_rate > 0 and rng.random() < a.net_spike_rate / fps:
+            sp = max(sp, rng.uniform(150.0, 400.0))
+        self.net_spike = sp
+        return (a.net_ms + max(0.0, self.net_x) + sp) / 1000.0
+
+    async def send_frame(self, b):
+        if self.srv.args.net_ms <= 0 and self.srv.args.net_jitter_ms <= 0:
+            await self.send_bytes(b)
+            return
+        if getattr(self, "net_q", None) is None:
+            self.net_q = asyncio.Queue()
+            self.net_last = 0.0
+            asyncio.create_task(self._net_sender())
+        due = max(time.monotonic() + self._net_delay_s(), self.net_last)
+        self.net_last = due
+        self.net_q.put_nowait((due, b))
+
+    async def _net_sender(self):
+        while not self.closed:
+            due, b = await self.net_q.get()
+            d = due - time.monotonic()
+            if d > 0:
+                await asyncio.sleep(d)
+            await self.send_bytes(b)
+
     async def error(self, msg):
         log("error:", msg)
         try:
@@ -506,6 +540,7 @@ class Session:
                 "character": ch, "width": w, "height": h, "fps": fps, "codec": codec,
                 "bitrate": int(m.get("bitrate", 2000000)), "lookahead_ms": float(m.get("lookahead_ms", 133)),
                 "backend": m.get("backend"), "opts": m.get("opts") or {},
+                "gop_s": float(m["gop_s"]) if m.get("gop_s") else None,                   # as the real server
             }
         except Exception as e:
             return await self.error(f"bad start: {e}")
@@ -730,7 +765,7 @@ class Session:
                 for fn, payload, kf in outs:
                     flags = (FLAG_KEY if kf else 0) | (FLAG_JPEG if self.cfg["codec"] == "jpeg" else 0)
                     self.since_kf = 0 if kf else self.since_kf + 1
-                    await self.send_bytes(V_HDR.pack(MSG_V, flags, 0, fn, fn / fps) + payload)
+                    await self.send_frame(V_HDR.pack(MSG_V, flags, 0, fn, fn / fps) + payload)
                 self.win.append((time.monotonic(), r_ms, e_ms))
                 self.next_j = j + 1
                 dbg = self.rigdbg
@@ -810,6 +845,8 @@ class Session:
 class StubServer:
     def __init__(self, args):
         self.args = args
+        import random as _random
+        self.net_rng = _random.Random(getattr(args, "net_seed", 5049))   # netsim
         self.key = args.key if args.key is not None else os.environ.get("RENDER_KEY")
         self.current = None
         if args.encoder == "auto":
@@ -888,6 +925,10 @@ def main():
     ap.add_argument("--init-ms", type=float, default=300.0)
     ap.add_argument("--encoder", choices=["auto", "pyav", "ffmpeg"], default="auto")
     ap.add_argument("--x264-threads", type=int, default=2)
+    ap.add_argument("--net-ms", type=float, default=0.0, help="extra one-way delay on every video frame (ms)")
+    ap.add_argument("--net-jitter-ms", type=float, default=0.0, help="AR(1) jitter std on that delay (ms)")
+    ap.add_argument("--net-spike-rate", type=float, default=0.0, help="delay spikes (150-400 ms, decaying) per second")
+    ap.add_argument("--net-seed", type=int, default=5049)
     args = ap.parse_args()
     try:
         asyncio.run(amain(args))
